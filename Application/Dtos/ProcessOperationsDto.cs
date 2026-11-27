@@ -19,7 +19,11 @@ public sealed class ProcessOperationTaskDto
     public string TaskDefinitionKey { get; set; } = string.Empty;
     public string TaskName { get; set; } = string.Empty;
     public string? Assignee { get; set; }
+    public string? AssigneeName { get; set; }
     public List<string> CandidateUsers { get; set; } = new();
+    public Dictionary<string, string> CandidateUserNames { get; set; } = new();
     public DateTime CreateTime { get; set; }
     public bool CanReassign { get; set; }
+        public bool RestrictToRecommended { get; set; }
+        public List<string> AssignmentCandidates { get; set; } = new();
 }

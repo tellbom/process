@@ -21,6 +21,22 @@ namespace FlowableWrapper.Infrastructure.Flowable
             _logger = logger;
         }
 
+        public async Task<DateTime?> GetProcessCompletedAtAsync(string processInstanceId)
+        {
+            try
+            {
+                var instance = await _http.GetAsync<HistoricProcessResponse>(
+                    $"history/historic-process-instances/{Uri.EscapeDataString(processInstanceId)}");
+                return instance?.Id == processInstanceId && string.IsNullOrEmpty(instance.DeleteReason)
+                    ? instance.EndTime?.UtcDateTime
+                    : null;
+            }
+            catch (FlowableApiException ex) when (ex.StatusCode == 404)
+            {
+                return null;
+            }
+        }
+
         public async Task<List<FlowableHistoricTask>> QueryHistoricTasksAsync(
             FlowableHistoricTaskQuery query)
         {
@@ -67,6 +83,13 @@ namespace FlowableWrapper.Infrastructure.Flowable
                 }
                 else if (result.Data.Count < pageSize) return tasks;
             }
+        }
+
+        private class HistoricProcessResponse
+        {
+            public string? Id { get; set; }
+            public DateTimeOffset? EndTime { get; set; }
+            public string? DeleteReason { get; set; }
         }
 
         private class FlowableHistoricTaskListResponse

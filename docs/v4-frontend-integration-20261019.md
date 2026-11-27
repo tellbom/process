@@ -76,3 +76,11 @@ POST /api/processes/terminate
 4. BPMN 管理、业务系统自己的发起表单、后台迁移管理没有在本次扩展成新页面。流程前端没有现存 startProcess 业务调用者，requestId 类型补齐不等于外部业务系统已完成升级。
 5. V3 和两仓库已有未提交改动均保留。本次没有提交或推送 Git，也没有修改账号权限、开启回调 Worker 或替换其他业务服务。
 
+
+## 审签姓名与历史节点名称
+
+- `POST /api/processes/start` 可传顶层 `userName`。省略或留空时，后端依次尝试 `Jwt.UserNameClaim` 和 `Jwt.FallbackUserNameClaims`。两处均无法取得姓名时返回 HTTP 400 和 `STARTER_NAME_REQUIRED`。发起人工号仍从 JWT 读取。姓名保存在流程中心的展示投影中。
+- `audit-history`、`progress.auditHistory`、`flow-render.completedRecords` 返回 `nodeName`、`operatorId` 和 `operatorName`。节点名称优先取实际 Flowable 历史任务名称。旧记录缺少可关联的姓名时，`operatorName` 为 `null`。
+- 列表、状态、进度、流程图与待办保留原有工号，并增加相应的 `createdByName`、`assigneeName`、`ownerName` 或工号到姓名的映射。业务表单和任务操作继续使用工号。
+
+DM8 先执行 `migrations/dm8/007_workflow_display_names_up.sql`。使用 `Dm8MigrationRunner` 时，可通过 `FLOW_DM8_MIGRATION_SCHEMA` 选择与应用 `Dm8:Schema` 相同的模式。ES 索引初始化会补齐姓名和节点名称映射。

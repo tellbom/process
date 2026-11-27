@@ -40,5 +40,6 @@ namespace FlowableWrapper.Domain.Flowable
         /// 若流程已结束或变量不存在，返回空字典。
         /// </summary>
         Task<Dictionary<string, object>> GetProcessVariablesAsync(string processInstanceId);
+        Task<(int Total, int Completed)?> GetMultiInstanceProgressAsync(string executionId);
     }
 }

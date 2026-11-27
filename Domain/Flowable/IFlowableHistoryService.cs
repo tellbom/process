@@ -14,5 +14,7 @@ namespace FlowableWrapper.Domain.Flowable
         /// </summary>
         Task<List<FlowableHistoricTask>> QueryHistoricTasksAsync(
             FlowableHistoricTaskQuery query);
+
+        Task<DateTime?> GetProcessCompletedAtAsync(string processInstanceId);
     }
 }

@@ -23,19 +23,19 @@ namespace FlowableWrapper.HttpApi.Controllers
         ///
         /// Content-Type: multipart/form-data
         ///   file          : .bpmn 文件
-        ///   slotConfigJson: 节点配置 JSON 字符串（见 slotConfig_v2.json）
+        ///   nodeConfigJson: 可选。省略时读取 BPMN 内嵌的节点配置。
         /// </summary>
         [HttpPost("deploy")]
         [Consumes("multipart/form-data")]
         public async Task<BpmnDeploymentResponse> Deploy(
             [FromForm] IFormFile file,
-            [FromForm] string slotConfigJson,
+            [FromForm] string? nodeConfigJson = null,
             [FromForm] string deploymentRequestId = null,
             [FromForm] string businessVersion = null)
         {
             return await _bpmnService.DeployAsync(
                 file,
-                slotConfigJson,
+                nodeConfigJson,
                 deploymentRequestId,
                 businessVersion);
         }

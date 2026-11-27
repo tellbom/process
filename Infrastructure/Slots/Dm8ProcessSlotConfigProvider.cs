@@ -7,6 +7,7 @@ using FlowableWrapper.Configuration;
 using FlowableWrapper.Domain.ElasticSearch;
 using FlowableWrapper.Domain.Reliability;
 using FlowableWrapper.Domain.Services;
+using FlowableWrapper.Infrastructure.Caching;
 using Microsoft.Extensions.Options;
 
 namespace FlowableWrapper.Infrastructure.Slots;
@@ -31,6 +32,7 @@ public sealed class Dm8ProcessSlotConfigProvider : IProcessSlotConfigProvider
     private readonly ILogger<Dm8ProcessSlotConfigProvider> _logger;
     private readonly IFlowableRepositoryService? _repository;
     private readonly BpmnDeploymentAppService? _artifacts;
+    private readonly WorkflowDefinitionCache? _definitionCache;
 
     public Dm8ProcessSlotConfigProvider(
         IWorkflowReliabilityStore store,
@@ -38,7 +40,8 @@ public sealed class Dm8ProcessSlotConfigProvider : IProcessSlotConfigProvider
         IOptions<Dm8Options> options,
         ILogger<Dm8ProcessSlotConfigProvider> logger,
         IFlowableRepositoryService? repository = null,
-        BpmnDeploymentAppService? artifacts = null)
+        BpmnDeploymentAppService? artifacts = null,
+        WorkflowDefinitionCache? definitionCache = null)
     {
         _store = store;
         _esService = esService;
@@ -46,18 +49,7 @@ public sealed class Dm8ProcessSlotConfigProvider : IProcessSlotConfigProvider
         _logger = logger;
         _repository = repository;
         _artifacts = artifacts;
-    }
-
-    public async Task<List<SlotDefinition>> GetSlotsForNodeAsync(
-        string processDefinitionKey,
-        string taskDefinitionKey,
-        int? processDefinitionVersion = null)
-    {
-        var map = await GetNodeSemanticMapAsync(
-            processDefinitionKey, processDefinitionVersion);
-        return map.TryGetValue(taskDefinitionKey, out var node)
-            ? node.Slots ?? new List<SlotDefinition>()
-            : new List<SlotDefinition>();
+        _definitionCache = definitionCache;
     }
 
     public async Task<Dictionary<string, NodeSemanticInfo>> GetNodeSemanticMapAsync(
@@ -68,10 +60,21 @@ public sealed class Dm8ProcessSlotConfigProvider : IProcessSlotConfigProvider
         {
             var latest = await _repository.GetLatestProcessDefinitionByKeyAsync(processDefinitionKey);
             if (latest == null) throw new InvalidOperationException($"Flowable definition not found: {processDefinitionKey}.");
-            var xml = await _repository.GetBpmnXmlByDefinitionIdAsync(latest.Id);
-            if (string.IsNullOrWhiteSpace(xml)) throw new InvalidOperationException($"Flowable BPMN resource missing: {latest.Id}.");
-            if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(WorkflowArtifactCompiler.Parse(xml)) != null)
-                return _artifacts!.ReadArtifactNodeMap(xml);
+            if (_definitionCache != null)
+            {
+                var cached = await _definitionCache.GetOrLoadBpmnAsync(
+                    latest.Id,
+                    () => _repository.GetBpmnXmlByDefinitionIdAsync(latest.Id));
+                if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(cached.Document) != null)
+                    return WorkflowDefinitionCache.CopyNodeMap(cached.NodeMap);
+            }
+            else
+            {
+                var xml = await _repository.GetBpmnXmlByDefinitionIdAsync(latest.Id);
+                if (string.IsNullOrWhiteSpace(xml)) throw new InvalidOperationException($"Flowable BPMN resource missing: {latest.Id}.");
+                if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(WorkflowArtifactCompiler.Parse(xml)) != null)
+                    return _artifacts!.ReadArtifactNodeMap(xml);
+            }
         }
         if (_options.Enabled && processDefinitionVersion.HasValue)
         {
@@ -112,16 +115,35 @@ public sealed class Dm8ProcessSlotConfigProvider : IProcessSlotConfigProvider
     {
         if (_repository != null && _artifacts != null)
         {
-            var definition = await _repository.GetProcessDefinitionByKeyAndVersionAsync(processDefinitionKey, processDefinitionVersion);
+            var definition = _definitionCache != null
+                ? await _definitionCache.GetOrLoadVersionedDefinitionAsync(
+                    processDefinitionKey,
+                    processDefinitionVersion,
+                    () => _repository.GetProcessDefinitionByKeyAndVersionAsync(processDefinitionKey, processDefinitionVersion))
+                : await _repository.GetProcessDefinitionByKeyAndVersionAsync(processDefinitionKey, processDefinitionVersion);
             if (definition == null) throw new InvalidOperationException($"Flowable definition not found: {processDefinitionKey} v{processDefinitionVersion}.");
-            var xml = await _repository.GetBpmnXmlByDefinitionIdAsync(definition.Id);
-            if (string.IsNullOrWhiteSpace(xml)) throw new InvalidOperationException($"Flowable BPMN resource missing: {definition.Id}.");
-            if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(WorkflowArtifactCompiler.Parse(xml)) != null)
-                return _artifacts.ReadArtifactNodeMap(xml);
+            if (_definitionCache != null)
+            {
+                var cached = await _definitionCache.GetOrLoadBpmnAsync(
+                    definition.Id,
+                    () => _repository.GetBpmnXmlByDefinitionIdAsync(definition.Id));
+                if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(cached.Document) != null)
+                    return WorkflowDefinitionCache.CopyNodeMap(cached.NodeMap);
+            }
+            else
+            {
+                var xml = await _repository.GetBpmnXmlByDefinitionIdAsync(definition.Id);
+                if (string.IsNullOrWhiteSpace(xml)) throw new InvalidOperationException($"Flowable BPMN resource missing: {definition.Id}.");
+                if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(WorkflowArtifactCompiler.Parse(xml)) != null)
+                    return _artifacts.ReadArtifactNodeMap(xml);
+            }
         }
-        var config = await _store.GetDefinitionConfigAsync(
-            processDefinitionKey,
-            processDefinitionVersion);
+        var config = _definitionCache != null
+            ? await _definitionCache.GetOrLoadDefinitionConfigAsync(
+                processDefinitionKey,
+                processDefinitionVersion,
+                () => _store.GetDefinitionConfigAsync(processDefinitionKey, processDefinitionVersion))
+            : await _store.GetDefinitionConfigAsync(processDefinitionKey, processDefinitionVersion);
         if (config == null)
             throw new InvalidOperationException(
                 $"Versioned workflow config not found: {processDefinitionKey} v{processDefinitionVersion}.");

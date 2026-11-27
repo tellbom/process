@@ -33,7 +33,7 @@ namespace FlowableWrapper.Api.Controllers
         /// 数据来源：
         ///   基本信息    → ES ProcessMetadataDocument
         ///   当前节点    → Flowable 实时查询
-        ///   审批历史    → ES ProcessAuditRecord
+        ///   审批历史    → Flowable 历史任务校验，DM8 和 ES 提供审签明细
         ///
         /// 流程已结束时 currentNodes 为空列表
         /// </summary>

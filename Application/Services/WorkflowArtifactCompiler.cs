@@ -1,4 +1,6 @@
 using System.Text.Json;
+using FlowableWrapper.Domain.ElasticSearch;
+using FlowableWrapper.Domain.Abstractions;
 using System.Xml;
 using System.Xml.Linq;
 using System.Text.RegularExpressions;
@@ -10,8 +12,9 @@ namespace FlowableWrapper.Application.Services;
 public static class WorkflowArtifactCompiler
 {
     public static readonly XNamespace Bpmn = "http://www.omg.org/spec/BPMN/20100524/MODEL";
-    public static readonly XNamespace Configuration = "urn:process-center:configuration:1";
-    private static readonly XNamespace Flowable = "http://flowable.org/bpmn";
+    public static readonly XNamespace Configuration = "urn:process-center:configuration:2";
+    internal static readonly XNamespace Flowable = "http://flowable.org/bpmn";
+    private static readonly Regex VariableExpression = new(@"^\$\{\s*([A-Za-z_]\w*)\s*\}$");
     private static readonly JsonSerializerOptions Json = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -82,110 +85,185 @@ public static class WorkflowArtifactCompiler
             var id = (string?)gateway.Attribute("id") ?? "";
             var outgoing = gateway.Parent!.Elements(Bpmn + "sequenceFlow").Where(x => (string?)x.Attribute("sourceRef") == id).ToList();
             if (outgoing.Count > 1)
+            {
+                var seenConditions = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var flow in outgoing)
-                    if ((string?)gateway.Attribute("default") != (string?)flow.Attribute("id") && string.IsNullOrWhiteSpace(flow.Element(Bpmn + "conditionExpression")?.Value))
-                        Issue("BRANCH_CONDITION_REQUIRED", (string?)flow.Attribute("id") ?? "", "conditionExpression", "排他分支必须有条件，或被设为默认分支。");
+                {
+                    var flowId = (string?)flow.Attribute("id") ?? "";
+                    var isDefault = (string?)gateway.Attribute("default") == (string?)flow.Attribute("id");
+                    var expr = flow.Element(Bpmn + "conditionExpression")?.Value;
+                    if (!isDefault && string.IsNullOrWhiteSpace(expr))
+                    {
+                        Issue("BRANCH_CONDITION_REQUIRED", flowId, "conditionExpression", "排他分支必须有条件，或被设为默认分支。");
+                    }
+                    else if (!isDefault && !string.IsNullOrWhiteSpace(expr))
+                    {
+                        var normalized = Regex.Replace(expr.Trim(), @"\s+", "");
+                        if (!seenConditions.Add(normalized))
+                            Issue("DUPLICATE_BRANCH_CONDITION", flowId, "conditionExpression",
+                                $"同一排他网关存在重复的分支条件 {expr.Trim()}，请修改其中一条分支的条件值（如改为 false）或将其设为默认分支。");
+                    }
+                }
+            }
         }
 
-        var configJson = string.IsNullOrWhiteSpace(request.SlotConfigJson)
-            ? ReadEmbeddedConfiguration(doc) ?? "[]" : request.SlotConfigJson;
-        List<NodeSlotConfig> config;
+        var configJson = request.NodeConfigJson ?? ReadEmbeddedConfiguration(doc) ?? "[]";
+        var tasks = process.Descendants().Where(x => x.Attribute("id") != null && IsAssignmentNode(x)).ToList();
+        var startup = FindStarter(process);
         try
         {
-            using var parsed = JsonDocument.Parse(configJson);
-            if (parsed.RootElement.ValueKind != JsonValueKind.Array) throw new JsonException("根元素必须是数组");
-            config = JsonSerializer.Deserialize<List<NodeSlotConfig>>(configJson, Json) ?? new();
-            if (config.Any(x => x == null)) throw new JsonException("节点配置不能为 null");
-            foreach (var entry in parsed.RootElement.EnumerateArray())
+            var policies = ReadPolicies(configJson);
+            var taskIds = tasks.Select(x => (string)x.Attribute("id")!).ToHashSet(StringComparer.Ordinal);
+            foreach (var policy in policies)
             {
-                if (!entry.TryGetProperty("inputHints", out var hints)) continue;
-                var id = entry.TryGetProperty("taskDefinitionKey", out var taskKey) ? taskKey.GetString() ?? "" : "";
-                if (hints.ValueKind != JsonValueKind.Array)
-                {
-                    Issue("INVALID_INPUT_HINT", id, "inputHints", "联调输入提示必须是数组。");
-                    continue;
-                }
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var hint in hints.EnumerateArray())
-                {
-                    if (hint.ValueKind != JsonValueKind.Object
-                        || !hint.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(name.GetString())
-                        || !hint.TryGetProperty("stage", out var stage) || stage.ValueKind != JsonValueKind.String || stage.GetString() is not ("start" or "complete")
-                        || (hint.TryGetProperty("description", out var description) && description.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)))
-                        Issue("INVALID_INPUT_HINT", id, "inputHints", "联调输入提示需要变量名称、start / complete 阶段和文本说明。");
-                    else if (!seen.Add(stage.GetString() + ":" + name.GetString()))
-                        Issue("DUPLICATE_INPUT_HINT", id, "inputHints", "同一节点同一填写阶段的变量提示重复。");
-                }
+                var id = policy.TaskDefinitionKey;
+                if (!taskIds.Contains(id)) Issue("UNKNOWN_TASK", id, "taskDefinitionKey", "节点配置没有对应的 BPMN 人工节点。");
+                if (policy.RejectTo is { } targets)
+                    foreach (var target in targets)
+                    {
+                        var sourceTask = tasks.FirstOrDefault(task => (string?)task.Attribute("id") == id);
+                        var targetTask = tasks.FirstOrDefault(task => (string?)task.Attribute("id") == target);
+                        if (targetTask == null || targetTask.Name != Bpmn + "userTask" || target == id || targetTask.Parent != sourceTask?.Parent)
+                            Issue("INVALID_REJECT_TARGET", id, "rejectTo", "驳回目标须为同一流程范围内的另一个人工节点。");
+                    }
             }
+            using var json = JsonDocument.Parse(configJson);
+            result.NodeConfigJson = JsonSerializer.Serialize(json.RootElement, Json).Replace("\r\n", "\n");
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
-            Issue("INVALID_CONFIGURATION", "", "slotConfigJson", "节点 JSON 无法解析：" + ex.Message);
+            Issue("INVALID_CONFIGURATION", "", "nodeConfigJson", ex.Message);
             return result;
         }
-        var tasks = process.Descendants(Bpmn + "userTask").ToList();
-        var taskIds = tasks.Select(x => (string?)x.Attribute("id") ?? "").ToHashSet(StringComparer.Ordinal);
-        var configuredIds = new HashSet<string>(StringComparer.Ordinal);
-        var slotIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var rejectCodes = config.Where(x => x.IsRejectTarget && !string.IsNullOrWhiteSpace(x.RejectCode))
-            .GroupBy(x => x.RejectCode, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.Count(), StringComparer.OrdinalIgnoreCase);
-        if (config.Count(x => x.IsStarterNode) > 1) Issue("MULTIPLE_STARTERS", "", "isStarterNode", "只能配置一个发起人节点。");
-        foreach (var node in config)
+
+        foreach (var task in tasks.Where(task => task.Name == Bpmn + "userTask"))
         {
-            var id = node.TaskDefinitionKey ?? "";
-            if (!taskIds.Contains(id)) Issue("UNKNOWN_TASK", id, "taskDefinitionKey", "JSON 配置没有对应的 BPMN 人工节点。");
-            if (!configuredIds.Add(id)) Issue("DUPLICATE_CONFIGURATION", id, "taskDefinitionKey", "同一个节点存在重复 JSON 配置。");
-            if (node.AssigneeMode is not (null or "" or "single" or "multiple")) Issue("INVALID_ASSIGNEE_MODE", id, "assigneeMode", "办理模式必须为 single 或 multiple。");
-            if (node.IsRejectTarget && (string.IsNullOrWhiteSpace(node.RejectCode) || rejectCodes[node.RejectCode] != 1))
-                Issue("INVALID_REJECT_TARGET", id, "rejectCode", "驳回目标编码必须填写且唯一。");
-            if (node.CanReject && !(node.RejectOptions?.Count > 0)) Issue("REJECT_OPTIONS_REQUIRED", id, "rejectOptions", "允许驳回时必须选择驳回目标。");
-            foreach (var option in node.RejectOptions ?? new())
-                if (option == null || string.IsNullOrWhiteSpace(option.RejectCode) || !rejectCodes.ContainsKey(option.RejectCode) || string.IsNullOrWhiteSpace(option.Label))
-                    Issue("INVALID_REJECT_OPTION", id, "rejectOptions", "驳回选项必须引用有效目标且填写名称。");
-            foreach (var slot in node.Slots ?? new())
-            {
-                if (slot == null) { Issue("INVALID_SLOT", id, "slots", "选人槽位不能为 null。"); continue; }
-                if (string.IsNullOrWhiteSpace(slot.SlotKey) || !slotIds.Add(slot.SlotKey)) Issue("INVALID_SLOT_KEY", id, "slots.slotKey", "选人槽位编码必须填写且全流程唯一。");
-                if (string.IsNullOrWhiteSpace(slot.RoleKey) || string.IsNullOrWhiteSpace(slot.VariableName)) Issue("INVALID_SLOT_BINDING", id, "slots", "选人槽位必须绑定角色和流程变量。");
-                if (slot.Mode is not ("single" or "multiple")) Issue("INVALID_SLOT_MODE", id, "slots.mode", "选人槽位模式必须为 single 或 multiple。");
-            }
-        }
-        foreach (var task in tasks)
-        {
-            var id = (string?)task.Attribute("id") ?? "";
-            if (!configuredIds.Contains(id)) Issue("MISSING_TASK_CONFIGURATION", id, "taskDefinitionKey", "此人工节点尚未配置业务属性。", "warning");
+            var id = (string)task.Attribute("id")!;
             var loop = task.Element(Bpmn + "multiInstanceLoopCharacteristics");
-            var collection = (string?)loop?.Attribute(Flowable + "collection") ?? "";
-            var collectionVariable = Regex.Match(collection, @"^\$\{\s*([A-Za-z_]\w*)\s*\}$");
-            var variable = collectionVariable.Success ? collectionVariable.Groups[1].Value : collection;
-            foreach (var owner in config)
-                foreach (var slot in owner.Slots ?? new())
-                    if (slot != null && loop != null && slot.VariableName == variable && slot.Mode == "single")
-                        Issue("SLOT_COLLECTION_MODE_MISMATCH", owner.TaskDefinitionKey, "slots.mode", $"选人变量 [{variable}] 被多人节点 [{id}] 作为集合使用，槽位应使用 multiple。");
-            if (loop != null && string.IsNullOrWhiteSpace((string?)loop.Attribute(Flowable + "collection")))
-                Issue("COLLECTION_REQUIRED", id, "collection", "多人节点缺少 Flowable 集合变量。");
-            if (loop != null && string.IsNullOrWhiteSpace((string?)loop.Attribute(Flowable + "elementVariable")))
-                Issue("ELEMENT_VARIABLE_REQUIRED", id, "elementVariable", "多人节点缺少单人变量。");
-            if (string.IsNullOrWhiteSpace((string?)task.Attribute(Flowable + "assignee")) && string.IsNullOrWhiteSpace((string?)task.Attribute(Flowable + "candidateUsers")) && string.IsNullOrWhiteSpace((string?)task.Attribute(Flowable + "candidateGroups")))
-                Issue("ASSIGNEE_REQUIRED", id, "assignee", "人工节点缺少处理人或候选人配置。");
+            var missingAssignment = new[] { "assignee", "candidateUsers", "candidateGroups" }
+                .All(name => string.IsNullOrWhiteSpace((string?)task.Attribute(Flowable + name)));
+            var key = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)))[..16];
+            if (loop != null && string.IsNullOrWhiteSpace((string?)loop.Attribute(Flowable + "collection"))
+                && loop.Element(Bpmn + "loopDataInputRef") == null && loop.Element(Bpmn + "loopCardinality") == null)
+            {
+                if (!missingAssignment)
+                    Issue("COLLECTION_REQUIRED", id, "collection", "多人节点需要集合或循环次数。");
+                else
+                {
+                    var item = "person_" + key;
+                    loop.SetAttributeValue(Flowable + "collection", "${assignees_" + key + "}");
+                    loop.SetAttributeValue(Flowable + "elementVariable", item);
+                    task.SetAttributeValue(Flowable + "assignee", "${" + item + ".asText()}");
+                }
+            }
+            if (loop == null && missingAssignment)
+                task.SetAttributeValue(Flowable + "assignee", id == startup ? "${starterAssignee}" : "${assignee_" + key + "}");
         }
-        if (!doc.Descendants().Any(x => x.Name.LocalName == "BPMNDiagram")) Issue("LAYOUT_MISSING", "", "diagram", "文件没有图形坐标，导入画布时将尝试自动布局。", "warning");
-        // 保留 JSON 中未被当前版本识别的扩展字段及 callbackUrl 的缺省/显式空值语义。
-        using (var jsonDoc = JsonDocument.Parse(configJson)) result.SlotConfigJson = JsonSerializer.Serialize(jsonDoc.RootElement, Json).Replace("\r\n", "\n");
-        var ext = process.Element(Bpmn + "extensionElements");
-        if (ext == null)
+        foreach (var group in tasks.Select(task => (Task: task, Binding: ReadAssignment(task)))
+                     .Where(item => item.Binding != null).GroupBy(item => item.Binding!.VariableName, StringComparer.Ordinal))
+            if (group.Count() > 1)
+                foreach (var item in group)
+                    Issue("SHARED_ASSIGNEE_VARIABLE", item.Binding!.NodeId, "assignee", "每个节点需要独立的办理人员变量。");
+
+        var extensions = process.Element(Bpmn + "extensionElements");
+        if (extensions == null)
         {
-            ext = new XElement(Bpmn + "extensionElements");
-            // BPMN XSD requires documentation* before extensionElements; inserting
-            // extensionElements as the first child makes Flowable reject the file.
+            extensions = new XElement(Bpmn + "extensionElements");
             var documentation = process.Elements(Bpmn + "documentation").LastOrDefault();
-            if (documentation != null) documentation.AddAfterSelf(ext);
-            else process.AddFirst(ext);
+            if (documentation != null) documentation.AddAfterSelf(extensions);
+            else process.AddFirst(extensions);
         }
-        ext.Elements(Configuration + "nodeConfigurations").Remove();
-        ext.Add(new XElement(Configuration + "nodeConfigurations", result.SlotConfigJson));
+        extensions.Elements(Configuration + "nodeConfigurations").Remove();
+        extensions.Add(new XElement(Configuration + "nodeConfigurations", result.NodeConfigJson));
         doc.Root!.SetAttributeValue(XNamespace.Xmlns + "pc", Configuration.NamespaceName);
         result.BpmnXml = doc.ToString();
         return result;
+    }
+
+    private static List<WorkflowNodePolicy> ReadPolicies(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Array) throw new JsonException("节点策略须为数组。");
+        var result = new List<WorkflowNodePolicy>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var fields = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "taskDefinitionKey", "restrictToRecommended", "canReassign", "rejectTo", "pageCode", "callbackUrl", "inputHints"
+        };
+        foreach (var row in document.RootElement.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Any(property => !fields.Contains(property.Name)))
+                throw new JsonException("节点策略包含未知字段。人员绑定、节点名称和流程分支由 BPMN 定义。");
+            var policy = row.Deserialize<WorkflowNodePolicy>(Json)!;
+            if (string.IsNullOrWhiteSpace(policy.TaskDefinitionKey) || !ids.Add(policy.TaskDefinitionKey))
+                throw new JsonException("节点策略须使用唯一的 taskDefinitionKey。");
+            if (policy.RejectTo?.Any(string.IsNullOrWhiteSpace) == true || policy.RejectTo?.Distinct().Count() < policy.RejectTo?.Count)
+                throw new JsonException("驳回目标须为唯一、非空的节点 ID。");
+            if (policy.InputHints?.Any(hint => hint == null || string.IsNullOrWhiteSpace(hint.Name) || hint.Stage is not ("start" or "complete")) == true)
+                throw new JsonException("联调提示需要变量名和 start / complete 阶段。");
+            policy.CallbackUrlSpecified = row.TryGetProperty("callbackUrl", out _);
+            result.Add(policy);
+        }
+        return result;
+    }
+
+    internal static Dictionary<string, NodeSemanticInfo> ReadNodeMap(XDocument document)
+    {
+        var process = document.Root!.Element(Bpmn + "process")!;
+        var policies = ReadPolicies(ReadEmbeddedConfiguration(document) ?? "[]").ToDictionary(x => x.TaskDefinitionKey, StringComparer.Ordinal);
+        var tasks = process.Descendants().Where(x => x.Attribute("id") != null && IsAssignmentNode(x))
+            .ToDictionary(x => (string)x.Attribute("id")!, StringComparer.Ordinal);
+        var starter = FindStarter(process);
+        return tasks.ToDictionary(pair => pair.Key, pair =>
+        {
+            var (id, task) = pair;
+            policies.TryGetValue(id, out var policy);
+            var assignment = ReadAssignment(task);
+            if (assignment != null) assignment.RestrictToRecommended = policy?.RestrictToRecommended == true;
+            var options = (policy?.RejectTo ?? new()).Select(target => new RejectOption
+            {
+                RejectCode = target,
+                Label = "退回" + ((string?)tasks[target].Attribute("name") ?? target)
+            }).ToList();
+            return new NodeSemanticInfo
+            {
+                TaskDefinitionKey = id, NodeSemantic = id, PageCode = policy?.PageCode,
+                IsStarterNode = id == starter, RoleKey = id, AssigneeMode = assignment?.Mode,
+                Assignment = assignment, RestrictToRecommended = policy?.RestrictToRecommended == true,
+                CanReassign = policy?.CanReassign == true, CanReject = options.Count > 0, RejectOptions = options,
+                CallbackUrlSpecified = policy?.CallbackUrlSpecified == true, CallbackUrl = policy?.CallbackUrl
+            };
+        }, StringComparer.Ordinal);
+    }
+
+    internal static bool IsAssignmentNode(XElement node) => node.Name == Bpmn + "userTask"
+        || node.Name == Bpmn + "subProcess" && node.Element(Bpmn + "multiInstanceLoopCharacteristics") != null;
+
+    private static string? FindStarter(XElement process)
+    {
+        var entries = process.Elements(Bpmn + "startEvent").ToList();
+        if (entries.Count != 1) return null;
+        var outgoing = process.Elements(Bpmn + "sequenceFlow")
+            .Where(flow => (string?)flow.Attribute("sourceRef") == (string?)entries[0].Attribute("id")).ToList();
+        if (outgoing.Count != 1 || outgoing[0].Element(Bpmn + "conditionExpression") != null) return null;
+        var target = (string?)outgoing[0].Attribute("targetRef");
+        return process.Elements(Bpmn + "userTask").Any(task => (string?)task.Attribute("id") == target) ? target : null;
+    }
+
+    internal static WorkflowAssignmentBinding? ReadAssignment(XElement task)
+    {
+        var id = (string?)task.Attribute("id");
+        var loop = task.Element(Bpmn + "multiInstanceLoopCharacteristics");
+        var expression = loop == null
+            ? (string?)task.Attribute(Flowable + "assignee")
+            : (string?)loop.Attribute(Flowable + "collection") ?? loop.Element(Bpmn + "loopDataInputRef")?.Value;
+        var match = VariableExpression.Match(expression ?? "");
+        var variable = match.Success ? match.Groups[1].Value : loop != null && Regex.IsMatch(expression ?? "", @"^[A-Za-z_]\w*$") ? expression : null;
+        if (id == null || variable == null || variable == "starterAssignee") return null;
+        return new WorkflowAssignmentBinding
+        {
+            NodeId = id, Label = (string?)task.Attribute("name") ?? id,
+            VariableName = variable, Mode = loop == null ? "single" : "multiple"
+        };
     }
 }

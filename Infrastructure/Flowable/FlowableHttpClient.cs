@@ -50,7 +50,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
         {
             _logger.LogDebug("Flowable GET (raw) {Path}", path);
 
-            var response = await _http.GetAsync(path);
+            using var response = await _http.GetAsync(path);
             await EnsureSuccessAsync(response, path);
 
             return await response.Content.ReadAsStringAsync();
@@ -59,7 +59,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
         public async Task<T> GetAsync<T>(string path)
         {
             _logger.LogDebug("Flowable GET {Path}", path);
-            var response = await _http.GetAsync(path);
+            using var response = await _http.GetAsync(path);
             await EnsureSuccessAsync(response, path);
             return await response.Content.ReadFromJsonAsync<T>(JsonOptions);
         }
@@ -67,11 +67,11 @@ namespace FlowableWrapper.Infrastructure.Flowable
         public async Task<T> PostAsync<T>(string path, object body)
         {
             _logger.LogDebug("Flowable POST {Path}", path);
-            var content = new StringContent(
+            using var content = new StringContent(
                 JsonSerializer.Serialize(body, JsonOptions),
                 Encoding.UTF8,
                 "application/json");
-            var response = await _http.PostAsync(path, content);
+            using var response = await _http.PostAsync(path, content);
             await EnsureSuccessAsync(response, path);
             return await response.Content.ReadFromJsonAsync<T>(JsonOptions);
         }
@@ -79,29 +79,29 @@ namespace FlowableWrapper.Infrastructure.Flowable
         public async Task PostAsync(string path, object body)
         {
             _logger.LogDebug("Flowable POST {Path}", path);
-            var content = new StringContent(
+            using var content = new StringContent(
                 JsonSerializer.Serialize(body, JsonOptions),
                 Encoding.UTF8,
                 "application/json");
-            var response = await _http.PostAsync(path, content);
+            using var response = await _http.PostAsync(path, content);
             await EnsureSuccessAsync(response, path);
         }
 
         public async Task PutAsync(string path, object body)
         {
             _logger.LogDebug("Flowable PUT {Path}", path);
-            var content = new StringContent(
+            using var content = new StringContent(
                 JsonSerializer.Serialize(body, JsonOptions),
                 Encoding.UTF8,
                 "application/json");
-            var response = await _http.PutAsync(path, content);
+            using var response = await _http.PutAsync(path, content);
             await EnsureSuccessAsync(response, path);
         }
 
         public async Task<T> PostMultipartAsync<T>(string path, MultipartFormDataContent content)
         {
             _logger.LogDebug("Flowable POST multipart {Path}", path);
-            var response = await _http.PostAsync(path, content);
+            using var response = await _http.PostAsync(path, content);
             await EnsureSuccessAsync(response, path);
             return await response.Content.ReadFromJsonAsync<T>(JsonOptions);
         }
@@ -109,7 +109,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
         public async Task DeleteAsync(string path)
         {
             _logger.LogDebug("Flowable DELETE {Path}", path);
-            var response = await _http.DeleteAsync(path);
+            using var response = await _http.DeleteAsync(path);
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return; // 幂等，不存在视为成功
             await EnsureSuccessAsync(response, path);

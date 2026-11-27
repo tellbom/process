@@ -10,6 +10,7 @@ namespace FlowableWrapper.Infrastructure.Dm8;
 public sealed class Dm8WorkflowReliabilityStore : IWorkflowReliabilityStore
 {
     private readonly Dm8Options _options;
+    private readonly string? _connectionString;
     private readonly string _callbackTable;
     private readonly string _businessTable;
     private readonly string _leaseTable;
@@ -19,12 +20,23 @@ public sealed class Dm8WorkflowReliabilityStore : IWorkflowReliabilityStore
     public Dm8WorkflowReliabilityStore(IOptions<Dm8Options> options)
     {
         _options = options.Value;
+        _connectionString = NormalizeConnectionString(_options);
         var schema = BuildSchemaPrefix(_options.Schema);
         _callbackTable = $"{schema}WORKFLOW_CALLBACK_EVENT";
         _businessTable = $"{schema}WORKFLOW_BUSINESS_INSTANCE";
         _leaseTable = $"{schema}WORKFLOW_CALLBACK_LEASE";
         _definitionTable = $"{schema}WORKFLOW_DEFINITION_CONFIG";
         _actionTable = $"{schema}WORKFLOW_TASK_ACTION";
+    }
+
+    public async Task PingAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        Configure(command);
+        command.CommandText = "SELECT 1 FROM DUAL";
+        await command.ExecuteScalarAsync(cancellationToken);
     }
 
     public async Task<BusinessReservation> ReserveBusinessAsync(
@@ -55,7 +67,7 @@ public sealed class Dm8WorkflowReliabilityStore : IWorkflowReliabilityStore
 INSERT INTO {_businessTable}
 (
     BUSINESS_ID, REQUEST_ID, APPROVAL_ROUND,
-    BUSINESS_TYPE, BUSINESS_TITLE, CREATED_BY,
+    BUSINESS_TYPE, BUSINESS_TITLE, CREATED_BY, CREATED_BY_NAME,
     PROCESS_DEFINITION_KEY, FLOW_STATE, CALLBACK_STATE,
     CALLBACK_CONFIG_SNAPSHOT, RECOMMENDED_ASSIGNEES_SNAPSHOT,
     NODE_DESCRIPTIONS_SNAPSHOT, ROW_VERSION, DATA_VERSION,
@@ -64,7 +76,7 @@ INSERT INTO {_businessTable}
 VALUES
 (
     :business_id, :request_id, :approval_round,
-    :business_type, :business_title, :created_by,
+    :business_type, :business_title, :created_by, :created_by_name,
     :definition_key, 'starting', 'not_requested', :callback_snapshot,
     :recommended_snapshot, :exception_snapshot, 0, 0,
     CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
@@ -75,6 +87,7 @@ VALUES
             AddParameter(insert, "business_type", command.BusinessType);
             AddParameter(insert, "business_title", command.BusinessTitle);
             AddParameter(insert, "created_by", command.CreatedBy);
+            AddParameter(insert, "created_by_name", command.CreatedByName);
             AddParameter(insert, "definition_key", command.ProcessDefinitionKey);
             AddParameter(insert, "callback_snapshot", command.CallbackConfigSnapshot, DbType.String);
             AddParameter(insert, "recommended_snapshot", command.RecommendedAssigneesSnapshot, DbType.String);
@@ -90,7 +103,9 @@ VALUES
                            ?? await GetBusinessByBusinessIdAsync(
                                command.BusinessId,
                                cancellationToken);
-            if (existing != null)
+            if (existing != null
+                && (string.Equals(existing.RequestId, command.RequestId, StringComparison.Ordinal)
+                    || IsActive(existing.FlowState)))
                 return new BusinessReservation(false, existing);
             throw;
         }
@@ -154,6 +169,29 @@ WHERE ID = (
         AddParameter(command, "flow_state", flowState);
         AddParameter(command, "business_id", businessId);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<bool> TryMarkProcessCompletedAsync(
+        string processInstanceId,
+        DateTime completedAt,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        Configure(command);
+        command.CommandText = $@"
+UPDATE {_businessTable}
+SET FLOW_STATE = 'completed',
+    COMPLETED_AT = COALESCE(COMPLETED_AT, :completed_at),
+    UPDATED_AT = CURRENT_TIMESTAMP,
+    ROW_VERSION = ROW_VERSION + 1,
+    DATA_VERSION = DATA_VERSION + 1
+WHERE PROCESS_INSTANCE_ID = :process_instance_id
+  AND FLOW_STATE IN ('running', 'reconcile_required')";
+        AddParameter(command, "completed_at", completedAt, DbType.DateTime);
+        AddParameter(command, "process_instance_id", processInstanceId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     public async Task UpdateRecommendedAssigneesSnapshotAsync(
@@ -245,7 +283,7 @@ WHERE PROCESS_INSTANCE_ID = :process_instance_id";
        CALLBACK_STATE, CALLBACK_CONFIG_SNAPSHOT,
        RECOMMENDED_ASSIGNEES_SNAPSHOT, NODE_DESCRIPTIONS_SNAPSHOT,
        ROW_VERSION, DATA_VERSION,
-       CREATED_AT, UPDATED_AT, COMPLETED_AT
+       CREATED_AT, UPDATED_AT, COMPLETED_AT, CREATED_BY_NAME
 FROM {_businessTable}
 WHERE PROCESS_INSTANCE_ID IN ({string.Join(",", parameters)})";
         for (var index = 0; index < ids.Count; index++)
@@ -310,7 +348,7 @@ SELECT ID, BUSINESS_ID, REQUEST_ID, APPROVAL_ROUND,
        CALLBACK_STATE, CALLBACK_CONFIG_SNAPSHOT,
        RECOMMENDED_ASSIGNEES_SNAPSHOT, NODE_DESCRIPTIONS_SNAPSHOT,
        ROW_VERSION, DATA_VERSION,
-       CREATED_AT, UPDATED_AT, COMPLETED_AT
+       CREATED_AT, UPDATED_AT, COMPLETED_AT, CREATED_BY_NAME
 FROM {_businessTable}
 WHERE {where}
 ORDER BY CREATED_AT DESC, PROCESS_INSTANCE_ID ASC
@@ -429,13 +467,13 @@ INSERT INTO {_actionTable}
 (
     ACTION_ID, IDEMPOTENCY_KEY, BUSINESS_ID, PROCESS_INSTANCE_ID,
     TASK_ID, TASK_DEFINITION_KEY, ACTION_TYPE, OPERATOR_ID,
-    REQUEST_JSON, RESULT_STATE, DATA_VERSION, CREATED_AT, UPDATED_AT
+    REQUEST_JSON, RESULT_STATE, DATA_VERSION, CREATED_AT, UPDATED_AT, NODE_NAME, OPERATOR_NAME
 )
 VALUES
 (
     :action_id, :idempotency_key, :business_id, :process_instance_id,
     :task_id, :task_definition_key, :action_type, :operator_id,
-    :request_json, 'prepared', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+    :request_json, 'prepared', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, :node_name, :operator_name
 )";
             AddParameter(insert, "action_id", command.ActionId);
             AddParameter(insert, "idempotency_key", command.IdempotencyKey);
@@ -446,6 +484,8 @@ VALUES
             AddParameter(insert, "action_type", command.ActionType);
             AddParameter(insert, "operator_id", command.OperatorId);
             AddParameter(insert, "request_json", command.RequestJson, DbType.String);
+            AddParameter(insert, "node_name", command.NodeName);
+            AddParameter(insert, "operator_name", command.OperatorName);
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         catch
@@ -675,11 +715,12 @@ OFFSET {start} ROWS FETCH NEXT {size} ROWS ONLY";
             throw new ArgumentException("Worker id is required.", nameof(workerId));
 
         batchSize = Math.Clamp(batchSize, 1, 100);
+        await using var connection = CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+
         var candidates = new List<(string EventId, long RowVersion)>();
-        await using (var connection = CreateConnection())
+        await using (var select = connection.CreateCommand())
         {
-            await connection.OpenAsync(cancellationToken);
-            await using var select = connection.CreateCommand();
             Configure(select);
             select.CommandText = $@"
 SELECT EVENT_ID, ROW_VERSION
@@ -705,29 +746,33 @@ FETCH FIRST {batchSize} ROWS ONLY";
                 candidates.Add((reader.GetString(0), reader.GetInt64(1)));
         }
 
-        var claimedIds = new List<string>();
+        if (candidates.Count == 0)
+            return Array.Empty<WorkflowCallbackEvent>();
+
+        var leaseUntil = DateTime.Now.Add(leaseDuration);
+        var claimedIds = new List<string>(candidates.Count);
         foreach (var candidate in candidates)
         {
-            if (await TryClaimCallbackAsync(
+            if (await TryClaimCallbackOnConnectionAsync(
+                    connection,
                     candidate.EventId,
                     candidate.RowVersion,
                     workerId,
-                    DateTime.Now.Add(leaseDuration),
+                    leaseUntil,
                     cancellationToken))
             {
                 claimedIds.Add(candidate.EventId);
             }
         }
 
-        var leased = new List<WorkflowCallbackEvent>();
-        foreach (var eventId in claimedIds)
-        {
-            var item = await GetCallbackByEventIdAsync(eventId, cancellationToken);
-            if (item != null
-                && string.Equals(item.LeaseOwner, workerId, StringComparison.Ordinal))
-                leased.Add(item);
-        }
-        return leased;
+        if (claimedIds.Count == 0)
+            return Array.Empty<WorkflowCallbackEvent>();
+
+        return await GetCallbacksByEventIdsOnConnectionAsync(
+            connection,
+            claimedIds,
+            workerId,
+            cancellationToken);
     }
 
     public async Task<bool> RenewCallbackLeaseAsync(
@@ -832,15 +877,53 @@ FROM {_callbackTable}";
         };
     }
 
-    private async Task<bool> TryClaimCallbackAsync(
+    private async Task<IReadOnlyList<WorkflowCallbackEvent>> GetCallbacksByEventIdsOnConnectionAsync(
+        DmConnection connection,
+        IReadOnlyList<string> eventIds,
+        string workerId,
+        CancellationToken cancellationToken)
+    {
+        var parameters = string.Join(",", eventIds.Select((_, idx) => $":id_{idx}"));
+        await using var command = connection.CreateCommand();
+        Configure(command);
+        command.CommandText = $@"
+SELECT EVENT_ID, IDEMPOTENCY_KEY, BUSINESS_ID, PROCESS_INSTANCE_ID,
+       CALLBACK_ACTIVITY_ID, CALLBACK_TYPE, PAYLOAD, STATUS,
+       ATTEMPT_COUNT, NEXT_ATTEMPT_AT, LEASE_OWNER, LEASE_UNTIL,
+       LAST_HTTP_STATUS, LAST_ERROR, CREATED_AT, UPDATED_AT,
+       CONFIRMED_AT, COMPLETED_AT, ROW_VERSION
+FROM {_callbackTable}
+WHERE EVENT_ID IN ({parameters})
+  AND LEASE_OWNER = :lease_owner";
+        for (var i = 0; i < eventIds.Count; i++)
+            AddParameter(command, $"id_{i}", eventIds[i]);
+        AddParameter(command, "lease_owner", workerId);
+
+        var byId = new Dictionary<string, WorkflowCallbackEvent>(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var item = ReadCallback(reader);
+            byId[item.EventId] = item;
+        }
+
+        var ordered = new List<WorkflowCallbackEvent>(byId.Count);
+        foreach (var id in eventIds)
+        {
+            if (byId.TryGetValue(id, out var item))
+                ordered.Add(item);
+        }
+        return ordered;
+    }
+
+    private async Task<bool> TryClaimCallbackOnConnectionAsync(
+        DmConnection connection,
         string eventId,
         long expectedRowVersion,
         string workerId,
         DateTime leaseUntil,
         CancellationToken cancellationToken)
     {
-        await using var connection = CreateConnection();
-        await connection.OpenAsync(cancellationToken);
         await using var transaction =
             await connection.BeginTransactionAsync(cancellationToken);
         try
@@ -1055,7 +1138,7 @@ SELECT ID, BUSINESS_ID, REQUEST_ID, APPROVAL_ROUND,
        PROCESS_DEFINITION_KEY, PROCESS_DEFINITION_VERSION, FLOW_STATE,
        CALLBACK_STATE, CALLBACK_CONFIG_SNAPSHOT,
        RECOMMENDED_ASSIGNEES_SNAPSHOT, NODE_DESCRIPTIONS_SNAPSHOT,
-       ROW_VERSION, DATA_VERSION, CREATED_AT, UPDATED_AT, COMPLETED_AT
+       ROW_VERSION, DATA_VERSION, CREATED_AT, UPDATED_AT, COMPLETED_AT, CREATED_BY_NAME
 FROM {_businessTable}
 WHERE BUSINESS_ID = :business_id AND REQUEST_ID = :request_id";
         AddParameter(command, "business_id", businessId);
@@ -1077,14 +1160,17 @@ WHERE BUSINESS_ID = :business_id AND REQUEST_ID = :request_id";
         command.CommandText = $@"
 SELECT ACTION_ID, IDEMPOTENCY_KEY, BUSINESS_ID, PROCESS_INSTANCE_ID,
        TASK_ID, TASK_DEFINITION_KEY, ACTION_TYPE, OPERATOR_ID,
-       REQUEST_JSON, RESULT_STATE, FLOWABLE_RESULT, LAST_ERROR, DATA_VERSION
+       REQUEST_JSON, RESULT_STATE, FLOWABLE_RESULT, LAST_ERROR, DATA_VERSION,
+       NODE_NAME, OPERATOR_NAME, UPDATED_AT
 FROM {_actionTable}
 WHERE {column} = :{parameterName}";
         AddParameter(command, parameterName, value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-            return null;
-        return new WorkflowTaskAction
+        return await reader.ReadAsync(cancellationToken) ? ReadTaskAction(reader) : null;
+    }
+
+    private static WorkflowTaskAction ReadTaskAction(DbDataReader reader)
+        => new()
         {
             ActionId = reader.GetString(0),
             IdempotencyKey = reader.GetString(1),
@@ -1098,8 +1184,77 @@ WHERE {column} = :{parameterName}";
             ResultState = reader.GetString(9),
             FlowableResult = GetNullableString(reader, 10),
             LastError = GetNullableString(reader, 11),
-            DataVersion = reader.GetInt64(12)
+            DataVersion = reader.GetInt64(12),
+            NodeName = GetNullableString(reader, 13),
+            OperatorName = GetNullableString(reader, 14),
+            UpdatedAt = reader.GetDateTime(15)
         };
+
+    public async Task<IReadOnlyList<WorkflowTaskAction>> GetProcessTaskActionsAsync(
+        string processInstanceId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        Configure(command);
+        command.CommandText = $@"
+SELECT ACTION_ID, IDEMPOTENCY_KEY, BUSINESS_ID, PROCESS_INSTANCE_ID,
+       TASK_ID, TASK_DEFINITION_KEY, ACTION_TYPE, OPERATOR_ID,
+       REQUEST_JSON, RESULT_STATE, FLOWABLE_RESULT, LAST_ERROR, DATA_VERSION,
+       NODE_NAME, OPERATOR_NAME, UPDATED_AT
+FROM {_actionTable}
+WHERE PROCESS_INSTANCE_ID = :process_id
+  AND TASK_ID IS NOT NULL
+  AND ACTION_TYPE IN ('complete', 'reject', 'reassign')";
+        AddParameter(command, "process_id", processInstanceId);
+        var actions = new List<WorkflowTaskAction>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            actions.Add(ReadTaskAction(reader));
+        return actions;
+    }
+
+    public async Task<IReadOnlyDictionary<string, string>> GetKnownUserNamesAsync(
+        IReadOnlyCollection<string> userIds,
+        CancellationToken cancellationToken = default)
+    {
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (userIds.Count == 0) return names;
+        await using var connection = CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        foreach (var ids in userIds.Chunk(200))
+        {
+            await using var command = connection.CreateCommand();
+            Configure(command);
+            var creatorParameters = string.Join(",", ids.Select((_, index) => $":creator_{index}"));
+            var operatorParameters = string.Join(",", ids.Select((_, index) => $":actor_{index}"));
+            command.CommandText = $@"
+SELECT USER_ID, USER_NAME
+FROM (
+    SELECT USER_ID, USER_NAME,
+           ROW_NUMBER() OVER (PARTITION BY USER_ID ORDER BY OBSERVED_AT DESC, SOURCE_PRIORITY DESC, USER_NAME) AS ROW_NUM
+    FROM (
+        SELECT CREATED_BY AS USER_ID, CREATED_BY_NAME AS USER_NAME, CREATED_AT AS OBSERVED_AT, 0 AS SOURCE_PRIORITY
+        FROM {_businessTable}
+        WHERE CREATED_BY IN ({creatorParameters}) AND CREATED_BY_NAME IS NOT NULL AND PROCESS_INSTANCE_ID IS NOT NULL
+        UNION ALL
+        SELECT OPERATOR_ID AS USER_ID, OPERATOR_NAME AS USER_NAME, CREATED_AT AS OBSERVED_AT, 1 AS SOURCE_PRIORITY
+        FROM {_actionTable}
+        WHERE OPERATOR_ID IN ({operatorParameters}) AND OPERATOR_NAME IS NOT NULL
+          AND RESULT_STATE = 'applied' AND TASK_ID IS NOT NULL
+    ) observed
+) ranked
+WHERE ROW_NUM = 1";
+            for (var index = 0; index < ids.Length; index++)
+                AddParameter(command, $"creator_{index}", ids[index]);
+            for (var index = 0; index < ids.Length; index++)
+                AddParameter(command, $"actor_{index}", ids[index]);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                names.TryAdd(reader.GetString(0), reader.GetString(1));
+        }
+        return names;
     }
 
     private async Task<WorkflowBusinessInstance?> GetBusinessAsync(
@@ -1120,7 +1275,7 @@ SELECT ID, BUSINESS_ID, REQUEST_ID, APPROVAL_ROUND,
        CALLBACK_STATE, CALLBACK_CONFIG_SNAPSHOT,
        RECOMMENDED_ASSIGNEES_SNAPSHOT, NODE_DESCRIPTIONS_SNAPSHOT,
        ROW_VERSION, DATA_VERSION,
-       CREATED_AT, UPDATED_AT, COMPLETED_AT
+       CREATED_AT, UPDATED_AT, COMPLETED_AT, CREATED_BY_NAME
 FROM {_businessTable}
 WHERE {column} = :{parameterName}
 {(string.IsNullOrWhiteSpace(orderBy) ? string.Empty : $"ORDER BY {orderBy}")}";
@@ -1185,18 +1340,25 @@ WHERE EVENT_ID = :event_id
 
     private DmConnection CreateConnection()
     {
-        if (string.IsNullOrWhiteSpace(_options.ConnectionString))
+        if (string.IsNullOrWhiteSpace(_connectionString))
             throw new InvalidOperationException("Dm8 connection string is required.");
-        var connectionString = string.Concat(
-            _options.ConnectionString.Trim().TrimEnd(';'),
-            ";connPooling=true;connPoolSize=",
-            Math.Clamp(_options.ConnectionPoolSize, 10, 2000),
-            ";connPoolTimeout=",
-            Math.Clamp(
-                _options.ConnectionPoolTimeoutMilliseconds,
-                1000,
-                300000));
-        return new DmConnection(connectionString);
+        return new DmConnection(_connectionString);
+    }
+
+    private static string? NormalizeConnectionString(Dm8Options options)
+    {
+        if (string.IsNullOrWhiteSpace(options.ConnectionString))
+            return null;
+
+        var raw = options.ConnectionString.Trim().TrimEnd(';');
+        var sb = new System.Text.StringBuilder(raw);
+        if (!raw.Contains("connPooling=", StringComparison.OrdinalIgnoreCase))
+            sb.Append(";connPooling=true");
+        if (!raw.Contains("connPoolSize=", StringComparison.OrdinalIgnoreCase))
+            sb.Append(";connPoolSize=").Append(Math.Clamp(options.ConnectionPoolSize, 10, 2000));
+        if (!raw.Contains("connPoolTimeout=", StringComparison.OrdinalIgnoreCase))
+            sb.Append(";connPoolTimeout=").Append(Math.Clamp(options.ConnectionPoolTimeoutMilliseconds, 1000, 300000));
+        return sb.ToString();
     }
 
     private async Task DeleteLeaseAsync(
@@ -1298,7 +1460,8 @@ WHERE EVENT_ID = :event_id
             DataVersion = reader.GetInt64(16),
             CreatedAt = reader.GetDateTime(17),
             UpdatedAt = reader.GetDateTime(18),
-            CompletedAt = GetNullableDateTime(reader, 19)
+            CompletedAt = GetNullableDateTime(reader, 19),
+            CreatedByName = GetNullableString(reader, 20)
         };
 
     private static bool IsActive(string flowState)

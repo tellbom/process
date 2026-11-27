@@ -49,6 +49,19 @@ namespace FlowableWrapper.Infrastructure.ElasticSearch
             await EnsureIndexAsync<ProcessMetadataDocument>(_options.IndexName);
             await EnsureSemanticIndexAsync();
             await EnsureIndexAsync<ProcessAuditRecord>(_options.AuditIndexName);
+            var metadataMapping = await _client.MapAsync<ProcessMetadataDocument>(m => m
+                .Index(_options.IndexName)
+                .Properties(p => p.Text(t => t.Name(d => d.CreatedByName))));
+            if (!metadataMapping.IsValid)
+                throw new InvalidOperationException($"更新 ES 流程元数据姓名映射失败: {metadataMapping.DebugInformation}");
+
+            var auditMapping = await _client.MapAsync<ProcessAuditRecord>(m => m
+                .Index(_options.AuditIndexName)
+                .Properties(p => p
+                    .Text(t => t.Name(d => d.NodeName))
+                    .Text(t => t.Name(d => d.OperatorName))));
+            if (!auditMapping.IsValid)
+                throw new InvalidOperationException($"更新 ES 审签显示字段映射失败: {auditMapping.DebugInformation}");
         }
 
         /// <summary>

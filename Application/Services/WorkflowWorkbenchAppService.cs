@@ -35,24 +35,21 @@ public sealed class WorkflowWorkbenchAppService
         if (definition == null) throw new BusinessException("Flowable 中没有此流程定义。", "PROCESS_DEFINITION_NOT_FOUND");
         var xml = await _repository.GetBpmnXmlByDefinitionIdAsync(definition.Id);
         if (string.IsNullOrWhiteSpace(xml)) throw new BusinessException("Flowable 中的 BPMN 资源不可读取。", "BPMN_RESOURCE_NOT_FOUND");
-        var embedded = WorkflowArtifactCompiler.ReadEmbeddedConfiguration(WorkflowArtifactCompiler.Parse(xml));
-        if (embedded != null) return new() { Definition = definition, BpmnXml = xml, SlotConfigJson = embedded };
-
-        // 老部署没有携带 sidecar，显式标记兼容来源，重新发布后由 Flowable 资源完整承载。
-        var stored = await _store.GetDefinitionConfigAsync(key, definition.Version);
-        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-        var map = stored != null && stored.ProcessDefinitionId == definition.Id
-            ? JsonSerializer.Deserialize<Dictionary<string, NodeSemanticInfo>>(stored.ConfigJson, options) ?? new()
-            : await _es.GetNodeSemanticMapAsync(key);
-        var configs = new JsonArray();
-        foreach (var node in map.Values)
+        var document = WorkflowArtifactCompiler.Parse(xml);
+        var policies = WorkflowArtifactCompiler.ReadEmbeddedConfiguration(document) ?? "[]";
+        return new()
         {
-            var value = JsonSerializer.SerializeToNode(node, options)!.AsObject();
-            value.Remove("callbackUrlSpecified");
-            if (!node.CallbackUrlSpecified) value.Remove("callbackUrl");
-            configs.Add(value);
-        }
-        return new() { Definition = definition, BpmnXml = xml, SlotConfigJson = configs.ToJsonString(options), ConfigurationSource = "legacy-projection" };
+            Definition = definition, BpmnXml = xml, NodeConfigJson = policies,
+            AssignmentNodes = WorkflowArtifactCompiler.ReadNodeMap(document).Values
+                .Where(node => node.Assignment != null)
+                .Select(node => new WorkflowAssignmentOption
+                {
+                    NodeId = node.TaskDefinitionKey,
+                    Label = node.Assignment!.Label,
+                    Mode = node.Assignment.Mode,
+                    RestrictToRecommended = node.Assignment.RestrictToRecommended
+                }).ToList()
+        };
     }
 
     // 与正式启动接口使用相同的最新定义及不可变配置记录，只读取，不激活或创建实例。

@@ -1,7 +1,113 @@
-# 流程中心 API 测试规范
+# 流程中心 API 快速接入规范（v2 · 内网高并发版）
 
-> **版本**：Patch Plan V1.3（Slot 三键分离）
-> **栈**：FlowableWrapper .NET 6 + Flowable 7.2 + Elasticsearch + Redis + DM8
+> **核心原则**：Flowable BPMN 是流程结构与人员绑定的唯一真相；节点策略（`nodeConfigJson`）只描述附加策略；内网业务系统可在无 Keycloak Token 情况下直接通过请求头快速调用。
+> **架构栈**：.NET 6 + Flowable 7.2 + DM8 + Redis + Elasticsearch
+> **完整 API 手册**：全量接口参数、返回 DTO（含全量审签历史/驳回示例）、回调 JSON 契约与 iframe 协议详见 [docs/api-reference.md](docs/api-reference.md)。
+
+---
+
+## 一、快速上手（5 分钟接入）
+
+### 1. 内网身份识别（二选一）
+- **推荐方式 A（内网服务/联调直通）**：启用 `Jwt:AllowHeaderIdentity=true`、`Jwt:AllowDelegatedOperator=true`（`appsettings.json` 默认已开启），请求直接携带：
+  - `X-User-Id: EMP_001`（工号）
+  - `X-User-Name: %E5%BC%A0%E4%B8%89`（可选，姓名建议 URL 编码）
+- **方式 B（统一 SSO）**：携带 `Authorization: Bearer <jwt>`。
+
+> 开启 `Jwt:AllowDelegatedOperator=true` 时：`StartProcess` 若省略 `requestId` 或 `userName` 会自动兜底生成；`CompleteTask`/`ReassignTask` 允许服务端按请求体 `employeeId` / `operatorId` 代理办理。
+
+### 2. 部署/发布流程（BPMN + 节点策略）
+在前端「流程开发工作台」设计后点击**发布到 Flowable**，或直接调用：
+- `POST /api/flowable/workbench/compile`：校验 BPMN 与 `nodeConfigJson` 并自动补全变量绑定
+- `POST /api/flowable/bpmn/deploy`（`multipart/form-data`：`file` + `nodeConfigJson`）：发布并激活到 Flowable + DM8
+
+### 3. 全生命周期常用接口
+
+#### 3.1 启动流程 `POST /api/processes/start`
+```bash
+curl -X POST http://localhost:5012/api/processes/start \
+  -H "Content-Type: application/json" \
+  -H "X-User-Id: EMP_START" \
+  -d '{
+    "businessType": "purchase_approval",
+    "businessId": "BIZ_20261125_001",
+    "businessTitle": "服务器采购审批",
+    "nodeAssignments": {
+      "Task_Dept": {
+        "candidates": ["EMP_001", "EMP_002"],
+        "defaultUsers": ["EMP_001"]
+      }
+    },
+    "businessVariables": {
+      "approved": true
+    },
+    "callback": {
+      "url": "http://biz-service/api/wf/callback",
+      "timeoutSeconds": 30
+    }
+  }'
+```
+
+#### 3.2 查询我的待办 `GET /api/tasks/pending?employeeId=EMP_001&pageIndex=1&pageSize=20`
+返回待办任务 `taskId`、`taskDefinitionKey`、`pageUrl`、`canReject`、`rejectOptions`（`rejectCode` 即目标节点 ID）、`canReassign`。
+
+#### 3.3 预检下一步路线与选人 `POST /api/flowable/workbench/instances/{processInstanceId}/next-step`
+```json
+{
+  "businessId": "BIZ_20261125_001",
+  "taskId": "task-uuid-001",
+  "businessVariables": { "approved": true }
+}
+```
+返回 `resolved`、`variables`（待填分支条件）、`assignments`（仅包含当前路径下一跳需要的 `nodeId`、`mode`: `single`/`multiple`、`candidates`、`defaultUsers`）。
+
+#### 3.4 通过或驳回任务 `POST /api/tasks/complete`
+- **通过（action = 1）**：
+```json
+{
+  "businessId": "BIZ_20261125_001",
+  "taskId": "task-uuid-001",
+  "employeeId": "EMP_001",
+  "action": 1,
+  "comment": "同意采购",
+  "nextAssignees": {
+    "Task_Leader": ["EMP_005"]
+  },
+  "businessVariables": { "approved": true }
+}
+```
+- **驳回（action = 2，`rejectCode` 对应节点配置 `rejectTo` 中的节点 ID）**：
+```json
+{
+  "businessId": "BIZ_20261125_001",
+  "taskId": "task-uuid-001",
+  "employeeId": "EMP_001",
+  "action": 2,
+  "rejectCode": "Task_1",
+  "rejectReason": "预算附件不完整，请补充后重提"
+}
+```
+
+#### 3.5 转派任务 `POST /api/tasks/reassign`
+```json
+{
+  "businessId": "BIZ_20261125_001",
+  "taskId": "task-uuid-001",
+  "newAssignees": ["EMP_003"],
+  "reason": "出差代办",
+  "operatorId": "EMP_001"
+}
+```
+
+#### 3.6 健康与就绪检查
+- `GET /health/live`：进程存活检查
+- `GET /health/ready`：核心依赖（DM8、Flowable）检查；`Redis` 与 `ElasticSearch` 默认允许优雅降级，`CallbackWorker` 未启用时显示 `disabled`。
+
+---
+
+## 二、历史压测与旧版（Slot v1）参考归档
+
+> 注意：下方内容包含压测接口说明及**旧版 Slot v1** 历史文档；新版项目接入请以**上方第一节**与 [docs/workflow-authoring-simplification.md](docs/workflow-authoring-simplification.md) 为准。
 
 ## 压测用 A/B 完成回调
 

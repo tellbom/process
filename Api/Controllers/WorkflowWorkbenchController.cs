@@ -16,12 +16,10 @@ public sealed class WorkflowWorkbenchController : ControllerBase
     private readonly WorkflowWorkbenchAppService _workbench;
     private readonly ProcessOperationsAppService _operations;
     private readonly IFlowableRuntimeService _runtime;
-    private readonly IFlowableTaskService _tasks;
-    private readonly IProcessSlotConfigProvider _slots;
-    private readonly WorkflowNextStepAppService _nextStep;
-    public WorkflowWorkbenchController(WorkflowWorkbenchAppService workbench, ProcessOperationsAppService operations, IFlowableRuntimeService runtime,
-        IFlowableTaskService tasks, IProcessSlotConfigProvider slots, WorkflowNextStepAppService nextStep)
-        => (_workbench, _operations, _runtime, _tasks, _slots, _nextStep) = (workbench, operations, runtime, tasks, slots, nextStep);
+    private readonly TaskExecutionAppService _tasks;
+    public WorkflowWorkbenchController(WorkflowWorkbenchAppService workbench, ProcessOperationsAppService operations,
+        IFlowableRuntimeService runtime, TaskExecutionAppService tasks)
+        => (_workbench, _operations, _runtime, _tasks) = (workbench, operations, runtime, tasks);
 
     [HttpGet("definitions")]
     public async Task<ActionResult<ApiResult<WorkflowDefinitionPage>>> Definitions(
@@ -42,18 +40,7 @@ public sealed class WorkflowWorkbenchController : ControllerBase
 
     [HttpPost("instances/{processInstanceId}/next-step")]
     public async Task<ActionResult<ApiResult<WorkflowNextStepDto>>> NextStep(string processInstanceId, [FromBody] WorkflowNextStepRequest request)
-    {
-        var state = await _operations.GetAsync(request.BusinessId, processInstanceId);
-        if (!state.IsActive || !state.Tasks.Any(x => x.TaskId == request.TaskId))
-            throw new BusinessException("当前任务已变化，请刷新后重试。", "TASK_NOT_ACTIVE");
-        var task = await _tasks.GetTaskAsync(request.TaskId);
-        if (task.ProcessInstanceId != processInstanceId) throw new BusinessException("任务与流程实例不匹配。", "TASK_INSTANCE_MISMATCH");
-        var parts = task.ProcessDefinitionId.Split(':');
-        if (parts.Length < 2 || !int.TryParse(parts[1], out var version)) throw new BusinessException("任务绑定的定义版本不可读取。", "INVALID_DEFINITION_VERSION");
-        var slots = await _slots.GetSlotsForNodeAsync(parts[0], task.TaskDefinitionKey, version);
-        var (preview, _) = await _nextStep.ResolveAsync(task, request.BusinessVariables, slots);
-        return Ok(ApiResult<WorkflowNextStepDto>.Ok(preview));
-    }
+        => Ok(ApiResult<WorkflowNextStepDto>.Ok(await _tasks.PreviewNextStepAsync(processInstanceId, request)));
 
     [HttpGet("instances/{processInstanceId}/variables")]
     public async Task<ActionResult<ApiResult<Dictionary<string, object>>>> Variables(string processInstanceId, [FromQuery] string businessId)

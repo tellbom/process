@@ -49,9 +49,46 @@ public sealed class FailedDeliveryContractTests
         Assert.Equal(CallbackEventStatus.Cancelled, result.Status);
         Assert.Equal("not_active", result.ProcessState);
         Assert.Empty(result.AvailableActions);
+        Assert.Equal("{}", result.PayloadJson);
+        Assert.Null(result.RequestHeaders);
     }
 
-    private static WorkflowCallbackEvent CreateEvent(string status)
+    [Fact]
+    public void Map_extracts_business_callback_body_and_non_empty_headers()
+    {
+        var bodyJson = "{\"businessId\":\"biz-1\",\"callbackType\":\"NODE_COMPLETED\"}";
+        var payload = System.Text.Json.JsonSerializer.Serialize(new CallbackDispatchEnvelope
+        {
+            Url = "http://127.0.0.1:5012/api/test/workbench-callback",
+            Headers = new Dictionary<string, string>
+            {
+                ["X-Tenant"] = "default"
+            },
+            Body = bodyJson
+        });
+        var callbackEvent = CreateEvent(CallbackEventStatus.Succeeded, payload);
+
+        var result = FailedDeliveryAppService.Map(callbackEvent, null, includeFullError: false);
+
+        Assert.Equal("http://127.0.0.1:5012/api/test/workbench-callback", result.Target);
+        Assert.Equal(bodyJson, result.PayloadJson);
+        Assert.NotNull(result.RequestHeaders);
+        Assert.Equal("default", result.RequestHeaders!["X-Tenant"]);
+    }
+
+    [Fact]
+    public void Map_falls_back_gracefully_when_payload_is_not_envelope_json()
+    {
+        var callbackEvent = CreateEvent(CallbackEventStatus.DeadLetter, "raw-non-json-payload");
+
+        var result = FailedDeliveryAppService.Map(callbackEvent, null, includeFullError: false);
+
+        Assert.Null(result.Target);
+        Assert.Null(result.RequestHeaders);
+        Assert.Equal("raw-non-json-payload", result.PayloadJson);
+    }
+
+    private static WorkflowCallbackEvent CreateEvent(string status, string? payload = null)
         => new()
         {
             EventId = "event-1",
@@ -60,7 +97,7 @@ public sealed class FailedDeliveryContractTests
             ProcessInstanceId = "process-1",
             CallbackActivityId = "process_end",
             CallbackType = "process_completed",
-            Payload = "{\"url\":\"https://business.example/callback\",\"headers\":{},\"body\":\"{}\"}",
+            Payload = payload ?? "{\"url\":\"https://business.example/callback\",\"headers\":{},\"body\":\"{}\"}",
             Status = status,
             AttemptCount = 5,
             LastHttpStatus = 500,

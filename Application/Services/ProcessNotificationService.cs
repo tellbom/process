@@ -22,6 +22,11 @@ namespace FlowableWrapper.Application.Services
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         };
 
+        private static readonly SemaphoreSlim TokenLock = new(1, 1);
+        private static string? _cachedTokenKey;
+        private static string? _cachedAccessToken;
+        private static DateTime _tokenExpiresAtUtc;
+
         private readonly IFlowableTaskService _taskService;
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ProcessNotificationOptions _options;
@@ -154,24 +159,47 @@ namespace FlowableWrapper.Application.Services
             if (string.IsNullOrWhiteSpace(_options.ClientSecret))
                 throw new InvalidOperationException("ProcessNotification:ClientSecret is required.");
 
-            var client = _httpClientFactory.CreateClient("ProcessNotificationAuth");
-            using var response = await client.PostAsync(_options.TokenEndpoint, new FormUrlEncodedContent(
-                new Dictionary<string, string>
-                {
-                    ["grant_type"] = "client_credentials",
-                    ["client_id"] = _options.ClientId,
-                    ["client_secret"] = _options.ClientSecret
-                }));
+            var cacheKey = $"{_options.TokenEndpoint}|{_options.ClientId}";
+            if (!string.IsNullOrWhiteSpace(_cachedAccessToken)
+                && string.Equals(_cachedTokenKey, cacheKey, StringComparison.Ordinal)
+                && DateTime.UtcNow < _tokenExpiresAtUtc)
+                return _cachedAccessToken;
 
-            var body = await response.Content.ReadAsStringAsync();
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"User center token request failed. Status={(int)response.StatusCode}, Body={body}");
+            await TokenLock.WaitAsync();
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(_cachedAccessToken)
+                    && string.Equals(_cachedTokenKey, cacheKey, StringComparison.Ordinal)
+                    && DateTime.UtcNow < _tokenExpiresAtUtc)
+                    return _cachedAccessToken;
 
-            var token = JsonSerializer.Deserialize<TokenResponse>(body, JsonOptions);
-            if (string.IsNullOrWhiteSpace(token?.AccessToken))
-                throw new InvalidOperationException("User center token response does not contain access_token.");
+                var client = _httpClientFactory.CreateClient("ProcessNotificationAuth");
+                using var response = await client.PostAsync(_options.TokenEndpoint, new FormUrlEncodedContent(
+                    new Dictionary<string, string>
+                    {
+                        ["grant_type"] = "client_credentials",
+                        ["client_id"] = _options.ClientId,
+                        ["client_secret"] = _options.ClientSecret
+                    }));
 
-            return token.AccessToken;
+                var body = await response.Content.ReadAsStringAsync();
+                if (!response.IsSuccessStatusCode)
+                    throw new InvalidOperationException($"User center token request failed. Status={(int)response.StatusCode}, Body={body}");
+
+                var token = JsonSerializer.Deserialize<TokenResponse>(body, JsonOptions);
+                if (string.IsNullOrWhiteSpace(token?.AccessToken))
+                    throw new InvalidOperationException("User center token response does not contain access_token.");
+
+                var ttlSeconds = token.ExpiresIn > 60 ? token.ExpiresIn - 60 : Math.Max(30, token.ExpiresIn / 2);
+                _cachedTokenKey = cacheKey;
+                _cachedAccessToken = token.AccessToken;
+                _tokenExpiresAtUtc = DateTime.UtcNow.AddSeconds(ttlSeconds);
+                return token.AccessToken;
+            }
+            finally
+            {
+                TokenLock.Release();
+            }
         }
 
         private async Task SendMessageAsync(
@@ -261,6 +289,9 @@ namespace FlowableWrapper.Application.Services
         {
             [JsonPropertyName("access_token")]
             public string AccessToken { get; set; } = string.Empty;
+
+            [JsonPropertyName("expires_in")]
+            public int ExpiresIn { get; set; } = 300;
         }
 
         private sealed class SendMessageRequest

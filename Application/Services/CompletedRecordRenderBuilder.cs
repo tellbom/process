@@ -58,8 +58,11 @@ namespace FlowableWrapper.Application.Services
                     {
                         TaskId = record.TaskId,
                         NodeId = record.TaskDefinitionKey,
-                        NodeName = record.NodeSemantic ?? record.TaskDefinitionKey,
+                        NodeName = WorkflowAuditHistory.FirstValue(
+                            record.NodeName, historicByTaskId.GetValueOrDefault(record.TaskId)?.Name,
+                            record.NodeSemantic, record.TaskDefinitionKey),
                         OperatorId = record.OperatorId,
+                        OperatorName = record.OperatorName,
                         StartTime = startTime,
                         EndTime = endTime,
                         DurationSeconds = duration,

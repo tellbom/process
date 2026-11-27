@@ -10,6 +10,10 @@ namespace FlowableWrapper.Application.Dtos
     /// </summary>
     public class StartProcessRequest
     {
+        /// <summary>发起人姓名。留空时按 JWT 姓名 claim 配置解析。</summary>
+        [StringLength(128)]
+        public string? UserName { get; set; }
+
         [Required(ErrorMessage = "businessType 不能为空")]
         public string BusinessType { get; set; }
 
@@ -28,64 +32,16 @@ namespace FlowableWrapper.Application.Dtos
         /// </summary>
         public string? RequestId { get; set; }
 
-        /// <summary>
-        /// 首节点选人（基于 Slot 契约）
-        /// 传空数组时通过 businessVariables 直接传 assignee 变量名也可
-        /// 推荐人通过 AssigneeContract 传入（roleKey 维度），不通过此字段。
-        /// </summary>
-        public List<SlotSelection> InitialSlotSelections { get; set; }
-            = new List<SlotSelection>();
-
-        /// <summary>
-        /// 业务变量（直接注入 Flowable 启动变量）
-        /// 用途：assignee 变量（如 deptHeadAssignee）、网关条件变量等
-        /// starterAssignee 由流程中心从当前登录用户自动注入，无需传入
-        /// </summary>
-        public Dictionary<string, object> BusinessVariables { get; set; }
-            = new Dictionary<string, object>();
-
-        /// <summary>流程结束后回调业务系统的配置</summary>
-        public CallbackConfigDto Callback { get; set; }
-
-        /// <summary>
-        /// 按业务角色 Key 传入推荐处理人，内部展开为 RecommendedAssigneesSnapshot。
-        /// 不注入任何 Flowable 变量，不影响执行路径；最终生效人员仍来自 NextSlotSelections。
-        /// roleKey 对应 slot.json 中各节点配置的 roleKey 字段。
-        /// </summary>
-        public AssigneeContract? AssigneeContract { get; set; }
+        public Dictionary<string, WorkflowStartAssignment> NodeAssignments { get; set; } = new();
+        public Dictionary<string, object> BusinessVariables { get; set; } = new();
+        public CallbackConfigDto? Callback { get; set; }
     }
 
-    public class AssigneeContract
+    public sealed class WorkflowStartAssignment
     {
-        public List<RoleAssignment> Roles { get; set; } = new List<RoleAssignment>();
-
-        /// <summary>
-        /// 本次流程实例中各节点的动态详细说明。
-        /// 以数组承载，避免 roleKey 成为 Elasticsearch 动态字段。
-        /// 此数据只作为流程实例业务快照，不参与 Flowable 选人和路由。
-        /// </summary>
-        public List<NodeDescriptionInput> NodeDescriptions { get; set; }
-            = new List<NodeDescriptionInput>();
-    }
-
-    public class NodeDescriptionInput
-    {
-        /// <summary>与 NodeSemanticInfo.RoleKey 对应的节点角色 Key。</summary>
-        public string RoleKey { get; set; }
-
-        /// <summary>发起人针对本次流程填写的节点详细说明。</summary>
-        public string Description { get; set; }
-    }
-
-    public class RoleAssignment
-    {
-        /// <summary>Business role key matching NodeSemanticInfo.RoleKey.</summary>
-        public string RoleKey { get; set; }
-
-        /// <summary>single / multiple，仅作调用方语义描述，不参与 Flowable 变量投影。</summary>
-        public string Mode { get; set; }
-
-        public List<string> Users { get; set; } = new List<string>();
+        public List<string> Candidates { get; set; } = new();
+        public List<string> DefaultUsers { get; set; } = new();
+        public string? Description { get; set; }
     }
 
     public class CallbackConfigDto

@@ -22,6 +22,7 @@ namespace FlowableWrapper.Domain.ElasticSearch
         /// <summary>running / completed / terminated / callback_failed</summary>
         public string Status { get; set; }
         public string CreatedBy { get; set; }
+        public string? CreatedByName { get; set; }
         public DateTime CreatedTime { get; set; }
         public DateTime? CompletedTime { get; set; }
         public CallbackMetadata Callback { get; set; }
@@ -73,6 +74,9 @@ namespace FlowableWrapper.Domain.ElasticSearch
     public class NodeSemanticInfo
     {
         /// <summary>节点 Key，对应 BPMN taskDefinitionKey</summary>
+        public WorkflowAssignmentBinding? Assignment { get; set; }
+        public bool RestrictToRecommended { get; set; }
+
         public string TaskDefinitionKey { get; set; }
 
         /// <summary>业务语义，前端通过此值路由表单组件</summary>
@@ -121,11 +125,6 @@ namespace FlowableWrapper.Domain.ElasticSearch
         /// </summary>
         public string RejectCode { get; set; }
 
-        /// <summary>
-        /// Slot 定义列表
-        /// 当前节点完成时为下一节点选人的契约
-        /// </summary>
-        public List<SlotDefinition> Slots { get; set; } = new();
 
         /// <summary>
         /// 该节点绑定的业务角色 Key，对应 AssigneeContract.Roles[].RoleKey。
@@ -169,53 +168,6 @@ namespace FlowableWrapper.Domain.ElasticSearch
         public string Description { get; set; }
     }
 
-    /// <summary>
-    /// Slot 定义（选人契约）
-    /// 约定当前节点完成时需要为下一节点传入哪些处理人
-    /// </summary>
-    public class SlotDefinition
-    {
-        /// <summary>
-        /// 选人槽位 Key，同一流程全局唯一。
-        /// 前端按此 key 提交 nextSlotSelections，后端按此 key 返回 slotRecommendedUsers。
-        /// </summary>
-        public string SlotKey { get; set; }
-
-        /// <summary>
-        /// 该 slot 的候选人推荐池来源角色 Key。
-        /// 与 NodeSemanticInfo.RoleKey 含义不同：
-        /// - NodeSemanticInfo.RoleKey：当前节点的处理人角色（谁来审批这个节点）。
-        /// - SlotDefinition.RoleKey：该 slot 选人时应从哪个角色池取推荐人，
-        ///   即 RecommendedAssigneesSnapshot[slot.RoleKey]。
-        /// 同一节点的多个 slot 可以引用不同的 roleKey。
-        /// </summary>
-        public string RoleKey { get; set; }
-
-        /// <summary>前端展示标签</summary>
-        public string Label { get; set; }
-
-        /// <summary>single = 单人，multiple = 多人</summary>
-        public string Mode { get; set; }
-
-        /// <summary>
-        /// 对应的 Flowable 流程变量名。
-        /// 任务完成时后端将选人结果写入此变量，Flowable 引擎据此绑定下一节点 assignee。
-        /// 不暴露为前端提交 key，前端只感知 slotKey。
-        /// </summary>
-        public string VariableName { get; set; }
-
-        /// <summary>是否必填</summary>
-        public bool Required { get; set; } = true;
-
-        /// <summary>条件表达式，满足时才需要填写，如 needFeedback=true</summary>
-        public string ConditionalOn { get; set; }
-
-        /// <summary>
-        /// 是否限制只能从推荐范围内选人。后端不强拦截，仅在审计时记录是否越界。
-        /// </summary>
-        public bool RestrictToRecommended { get; set; } = false;
-    }
-
     // ══════════════════════════════════════════════════════════════
     // ES 流程定义语义文档（独立索引，与流程实例无关）
     // ══════════════════════════════════════════════════════════════
@@ -249,6 +201,7 @@ namespace FlowableWrapper.Domain.ElasticSearch
     /// </summary>
     public class ProcessAuditRecord
     {
+        public string? NodeName { get; set; }
         public string Id { get; set; }
         public string ProcessInstanceId { get; set; }
         public string BusinessId { get; set; }
@@ -266,6 +219,7 @@ namespace FlowableWrapper.Domain.ElasticSearch
         /// <summary>approve / reject</summary>
         public string Action { get; set; }
         public string OperatorId { get; set; }
+        public string? OperatorName { get; set; }
         public string Comment { get; set; }
         public string RejectReason { get; set; }
 
@@ -310,5 +264,17 @@ namespace FlowableWrapper.Domain.ElasticSearch
         public string SlotKey { get; set; }
         public string Label { get; set; }
         public List<string> Users { get; set; } = new();
+    }
+}
+
+namespace FlowableWrapper.Domain.ElasticSearch
+{
+    public sealed class WorkflowAssignmentBinding
+    {
+        public string NodeId { get; set; } = "";
+        public string Label { get; set; } = "";
+        public string VariableName { get; set; } = "";
+        public string Mode { get; set; } = "single";
+        public bool RestrictToRecommended { get; set; }
     }
 }

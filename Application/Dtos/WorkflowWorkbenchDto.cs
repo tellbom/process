@@ -5,7 +5,7 @@ namespace FlowableWrapper.Application.Dtos;
 public sealed class WorkflowArtifactRequest
 {
     public string BpmnXml { get; set; } = "";
-    public string? SlotConfigJson { get; set; }
+    public string? NodeConfigJson { get; set; }
 }
 
 public sealed class WorkflowArtifactIssue
@@ -23,7 +23,7 @@ public sealed class WorkflowArtifactResult
     public string ProcessDefinitionKey { get; set; } = "";
     public string ProcessDefinitionName { get; set; } = "";
     public string BpmnXml { get; set; } = "";
-    public string SlotConfigJson { get; set; } = "[]";
+    public string NodeConfigJson { get; set; } = "[]";
     public List<WorkflowArtifactIssue> Issues { get; set; } = new();
 }
 
@@ -37,8 +37,8 @@ public sealed class WorkflowDefinitionArtifact
 {
     public FlowableProcessDefinition Definition { get; set; } = new();
     public string BpmnXml { get; set; } = "";
-    public string SlotConfigJson { get; set; } = "[]";
-    public string ConfigurationSource { get; set; } = "flowable";
+    public string NodeConfigJson { get; set; } = "[]";
+    public List<WorkflowAssignmentOption> AssignmentNodes { get; set; } = new();
 }
 
 public sealed class WorkflowDefinitionReadiness
@@ -55,4 +55,23 @@ public sealed class WorkflowDefinitionGate
     public bool Passed { get; set; }
     public string Detail { get; set; } = "";
     public string Action { get; set; } = "";
+}
+
+internal sealed class WorkflowNodePolicy
+{
+    public string TaskDefinitionKey { get; set; } = "";
+    public bool RestrictToRecommended { get; set; }
+    public bool CanReassign { get; set; }
+    public List<string>? RejectTo { get; set; }
+    public string? PageCode { get; set; }
+    public string? CallbackUrl { get; set; }
+    public bool CallbackUrlSpecified { get; set; }
+    public List<WorkflowInputHint>? InputHints { get; set; }
+}
+
+internal sealed class WorkflowInputHint
+{
+    public string Name { get; set; } = "";
+    public string Stage { get; set; } = "";
+    public string? Description { get; set; }
 }

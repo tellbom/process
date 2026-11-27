@@ -64,55 +64,7 @@ public sealed class ReadinessWarmupService : BackgroundService
                 StringComparer.OrdinalIgnoreCase);
             try
             {
-                await ProbeRedisAsync(stoppingToken);
-                dependencies["redis"] = "ready";
-
-                if (!_dm8Options.Enabled)
-                    throw new InvalidOperationException(
-                        "DM8 reliability storage is disabled.");
-                using (var scope = _scopeFactory.CreateScope())
-                {
-                    var store = scope.ServiceProvider
-                        .GetRequiredService<IWorkflowReliabilityStore>();
-                    await store.GetCallbackQueueSnapshotAsync(stoppingToken);
-                    dependencies["dm8"] = "ready";
-
-                    var repository = scope.ServiceProvider
-                        .GetRequiredService<IFlowableRepositoryService>();
-                    await repository.GetLatestProcessDefinitionByKeyAsync(
-                        "__readiness_probe__");
-                    dependencies["flowable"] = "ready";
-                }
-
-                if (_options.RequireElasticSearch)
-                {
-                    if (!_indexesInitialized)
-                    {
-                        await _elasticSearch.InitializeIndexesAsync();
-                        _indexesInitialized = true;
-                    }
-                    else
-                    {
-                        await _elasticSearch.GetProcessMetadataBatchAsync(
-                            new List<string>
-                            {
-                                "__readiness_probe__"
-                            });
-                    }
-                    dependencies["elasticsearch"] = "ready";
-                }
-                else
-                {
-                    dependencies["elasticsearch"] = "degraded_allowed";
-                }
-
-                if (!_workerOptions.Enabled
-                    || !_workerTelemetry.IsInitialized)
-                {
-                    throw new InvalidOperationException(
-                        "Callback worker is not initialized.");
-                }
-                dependencies["callbackWorker"] = "ready";
+                await ProbeDependenciesAsync(dependencies, stoppingToken);
 
                 _state.SetReady(dependencies);
                 hasEverBeenReady = true;
@@ -166,6 +118,97 @@ public sealed class ReadinessWarmupService : BackgroundService
                         hasEverBeenReady ? 300 : 30)),
                     stoppingToken);
             }
+        }
+    }
+
+    internal async Task ProbeDependenciesAsync(
+        IDictionary<string, string> dependencies,
+        CancellationToken stoppingToken)
+    {
+        if (_options.RequireRedis)
+        {
+            await ProbeRedisAsync(stoppingToken);
+            dependencies["redis"] = "ready";
+        }
+        else
+        {
+            try
+            {
+                await ProbeRedisAsync(stoppingToken);
+                dependencies["redis"] = "ready";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Redis readiness probe failed; degraded mode allowed.");
+                dependencies["redis"] = "degraded";
+            }
+        }
+
+        if (!_dm8Options.Enabled)
+            throw new InvalidOperationException(
+                "DM8 reliability storage is disabled.");
+        using (var scope = _scopeFactory.CreateScope())
+        {
+            var store = scope.ServiceProvider
+                .GetRequiredService<IWorkflowReliabilityStore>();
+            await store.PingAsync(stoppingToken);
+            dependencies["dm8"] = "ready";
+
+            var repository = scope.ServiceProvider
+                .GetRequiredService<IFlowableRepositoryService>();
+            await repository.GetLatestProcessDefinitionByKeyAsync(
+                "__readiness_probe__");
+            dependencies["flowable"] = "ready";
+        }
+
+        if (_options.RequireElasticSearch)
+        {
+            if (!_indexesInitialized)
+            {
+                await _elasticSearch.InitializeIndexesAsync();
+                _indexesInitialized = true;
+            }
+            else
+            {
+                await _elasticSearch.GetProcessMetadataBatchAsync(
+                    new List<string>
+                    {
+                        "__readiness_probe__"
+                    });
+            }
+            dependencies["elasticsearch"] = "ready";
+        }
+        else if (!_indexesInitialized)
+        {
+            try
+            {
+                await _elasticSearch.InitializeIndexesAsync();
+                _indexesInitialized = true;
+                dependencies["elasticsearch"] = "ready";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "ElasticSearch initialization failed; degraded mode allowed.");
+                dependencies["elasticsearch"] = "degraded_allowed";
+            }
+        }
+        else
+        {
+            dependencies["elasticsearch"] = "degraded_allowed";
+        }
+
+        if (_workerOptions.Enabled)
+        {
+            if (!_workerTelemetry.IsInitialized)
+            {
+                throw new InvalidOperationException(
+                    "Callback worker is not initialized.");
+            }
+            dependencies["callbackWorker"] = "ready";
+        }
+        else
+        {
+            dependencies["callbackWorker"] = "disabled";
         }
     }
 

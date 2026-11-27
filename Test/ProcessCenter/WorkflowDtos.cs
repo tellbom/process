@@ -28,8 +28,11 @@ public sealed class StartProcessRequest
     [JsonPropertyName("businessDisplayName")]
     public string BusinessDisplayName { get; set; } = string.Empty;
 
-    [JsonPropertyName("initialSlotSelections")]
-    public List<SlotSelection> InitialSlotSelections { get; set; } = new();
+    [JsonPropertyName("requestId")]
+    public string RequestId { get; set; } = Guid.NewGuid().ToString("N");
+
+    [JsonPropertyName("nodeAssignments")]
+    public Dictionary<string, StartNodeAssignment> NodeAssignments { get; set; } = new();
 
     [JsonPropertyName("businessVariables")]
     public Dictionary<string, object> BusinessVariables { get; set; } = new();
@@ -37,8 +40,6 @@ public sealed class StartProcessRequest
     [JsonPropertyName("callback")]
     public CallbackConfig? Callback { get; set; }
 
-    [JsonPropertyName("assigneeContract")]
-    public AssigneeContract? AssigneeContract { get; set; }
 }
 
 public sealed class StartProcessResponse
@@ -82,8 +83,8 @@ public sealed class CompleteTaskRequest
     [JsonPropertyName("comment")]
     public string? Comment { get; set; }
 
-    [JsonPropertyName("nextSlotSelections")]
-    public List<SlotSelection> NextSlotSelections { get; set; } = new();
+    [JsonPropertyName("nextAssignees")]
+    public Dictionary<string, List<string>> NextAssignees { get; set; } = new();
 
     [JsonPropertyName("businessVariables")]
     public Dictionary<string, object> BusinessVariables { get; set; } = new();
@@ -104,43 +105,13 @@ public static class ApprovalAction
     public const int Reject = 2;
 }
 
-public sealed class SlotSelection
+public sealed class StartNodeAssignment
 {
-    [JsonPropertyName("slotKey")]
-    public string SlotKey { get; set; } = string.Empty;
+    [JsonPropertyName("candidates")]
+    public List<string> Candidates { get; set; } = new();
 
-    [JsonPropertyName("users")]
-    public List<string> Users { get; set; } = new();
-}
-
-public sealed class AssigneeContract
-{
-    [JsonPropertyName("roles")]
-    public List<RoleAssignment> Roles { get; set; } = new();
-
-    [JsonPropertyName("nodeDescriptions")]
-    public List<NodeDescriptionInput> NodeDescriptions { get; set; } = new();
-}
-
-public sealed class NodeDescriptionInput
-{
-    [JsonPropertyName("roleKey")]
-    public string RoleKey { get; set; } = string.Empty;
-
-    [JsonPropertyName("description")]
-    public string Description { get; set; } = string.Empty;
-}
-
-public sealed class RoleAssignment
-{
-    [JsonPropertyName("roleKey")]
-    public string RoleKey { get; set; } = string.Empty;
-
-    [JsonPropertyName("mode")]
-    public string Mode { get; set; } = "single";
-
-    [JsonPropertyName("users")]
-    public List<string> Users { get; set; } = new();
+    [JsonPropertyName("defaultUsers")]
+    public List<string> DefaultUsers { get; set; } = new();
 }
 
 public sealed class CallbackConfig

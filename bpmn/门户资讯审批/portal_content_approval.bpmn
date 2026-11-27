@@ -2,6 +2,7 @@
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
              xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
              xmlns:flowable="http://flowable.org/bpmn"
+             xmlns:pc="urn:process-center:configuration:2"
              xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
              xmlns:omgdc="http://www.omg.org/spec/DD/20100524/DC"
              xmlns:omgdi="http://www.omg.org/spec/DD/20100524/DI"
@@ -9,29 +10,30 @@
              expressionLanguage="http://www.w3.org/1999/XPath"
              targetNamespace="http://www.flowable.org/processdef">
 
-  <!--
-    流程：门户资讯审批
-    ProcessDefinitionKey : portal_content_approval
-    BusinessType         : portal_content_approval
-
-    场景：用户发布新闻/公告前提交审批，领导可驳回至发起人重新编辑。
-
-    节点：
-      UT-01 发起人提交
-      UT-02 领导审批
-      ST-03 通知业务系统流程已完成
-
-    启动变量：
-      starterAssignee            : 发起人工号
-      portalLeaderAssigneeList   : 领导审批人工号列表，UT-01 完成时通过 slot 写入
-
-    或签规则：
-      UT-02 为并行多实例领导审批节点，portalLeaderAssigneeList 中每个人生成一个待办。
-      任意一名领导审批通过后 completionCondition 成立，其余领导待办由 Flowable 取消，流程进入完成通知。
-  -->
   <process id="portal_content_approval"
            name="门户资讯审批"
            isExecutable="true">
+    <documentation>新闻或公告发布前审批。发起人提交时选择领导，任一领导通过即结束或签。</documentation>
+    <extensionElements>
+      <pc:nodeConfigurations>
+        [
+          {
+            "taskDefinitionKey": "ut01_starter_submit",
+            "pageCode": "https://httpbin.org/get?node=portal_content_starter_submit",
+            "callbackUrl": null
+          },
+          {
+            "taskDefinitionKey": "ut02_leader_approve",
+            "pageCode": "https://httpbin.org/get?node=portal_content_leader_approve",
+            "callbackUrl": null,
+            "restrictToRecommended": true,
+            "rejectTo": [
+              "ut01_starter_submit"
+            ]
+          }
+        ]
+      </pc:nodeConfigurations>
+    </extensionElements>
 
     <startEvent id="start_event" name="开始"/>
 
@@ -42,20 +44,7 @@
     <!-- UT-01 发起人提交（驳回落点） -->
     <userTask id="ut01_starter_submit"
               name="发起人提交"
-              flowable:assignee="${starterAssignee}">
-      <documentation>
-        处理人: 启动时由业务系统传入 starterAssignee
-        前端页面: https://httpbin.org/get?node=portal_content_starter_submit
-        操作: 编辑新闻/公告内容并提交审批
-        驳回落点: 领导审批驳回后回到此节点
-        slots: 选择多个领导审批人 → portalLeaderAssigneeList。驳回后可重新选择领导审批人
-      </documentation>
-      <extensionElements>
-        <flowable:field name="nodeSemantic" stringValue="PORTAL_CONTENT_STARTER_SUBMIT"/>
-        <flowable:field name="pageCode" stringValue="https://httpbin.org/get?node=portal_content_starter_submit"/>
-        <flowable:field name="isConvergencePoint" stringValue="false"/>
-      </extensionElements>
-    </userTask>
+              flowable:assignee="${starterAssignee}"/>
 
     <sequenceFlow id="flow_ut01_to_ut02"
                   sourceRef="ut01_starter_submit"
@@ -65,17 +54,6 @@
     <userTask id="ut02_leader_approve"
               name="领导审批"
               flowable:assignee="${portalLeaderAssignee.asText()}">
-      <documentation>
-        处理人: UT-01 完成时通过 portalLeaderAssigneeList 生成多个领导待办
-        前端页面: https://httpbin.org/get?node=portal_content_leader_approve
-        操作: 审核新闻/公告发布内容；任一领导通过即结束或签；任一领导也可驳回到发起人
-        slots: 无。审批通过后进入最终通知节点
-      </documentation>
-      <extensionElements>
-        <flowable:field name="nodeSemantic" stringValue="PORTAL_CONTENT_LEADER_APPROVE"/>
-        <flowable:field name="pageCode" stringValue="https://httpbin.org/get?node=portal_content_leader_approve"/>
-        <flowable:field name="isConvergencePoint" stringValue="false"/>
-      </extensionElements>
       <multiInstanceLoopCharacteristics isSequential="false"
                                         flowable:collection="${portalLeaderAssigneeList}"
                                         flowable:elementVariable="portalLeaderAssignee">

@@ -9,6 +9,7 @@ using FlowableWrapper.Domain.Reliability;
 using FlowableWrapper.Domain.Services;
 using FlowableWrapper.Infrastructure.CurrentUser;
 using FlowableWrapper.Infrastructure.ElasticSearch;
+using FlowableWrapper.Infrastructure.Caching;
 using FlowableWrapper.Infrastructure.Dm8;
 using FlowableWrapper.Infrastructure.Flowable;
 using FlowableWrapper.Infrastructure.Security;
@@ -183,19 +184,17 @@ builder.Services.AddScoped<IFlowableRepositoryService, FlowableRepositoryService
 builder.Services.AddSingleton<IElasticSearchService, ElasticSearchServiceImpl>();
 builder.Services.AddScoped<IWorkflowReliabilityStore, Dm8WorkflowReliabilityStore>();
 builder.Services.AddSingleton<OperationConcurrencyGate>();
+builder.Services.AddSingleton<WorkflowDefinitionCache>();
+builder.Services.AddSingleton<WorkflowDisplayNameCache>();
 
 // ═══════════════════════════════════════════════════════════════
 // 应用服务（Phase 3-9 逐步注册，此处预留占位注释）
 // ═══════════════════════════════════════════════════════════════
 
 // Phase 3 — Slot 模型
-builder.Services.AddScoped<SlotVariableConverter>();
 builder.Services.AddScoped<IProcessSlotConfigProvider, Dm8ProcessSlotConfigProvider>();
 
 // Phase 3 (Patch Plan V1.2) - assignee contract services
-// AssigneeContractConverter: role contract -> RecommendedAssigneesSnapshot
-builder.Services.AddScoped<AssigneeContractConverter>();
-// LoopAssignmentProjector is deprecated and no longer registered.
 
 // Phase 5 — 任务执行
 builder.Services.AddScoped<TaskExecutionAppService>();
@@ -207,6 +206,7 @@ builder.Services.AddScoped<ProcessLifecycleAppService>();
 builder.Services.AddScoped<BpmnDeploymentAppService>();
 builder.Services.AddScoped<WorkflowWorkbenchAppService>();
 builder.Services.AddScoped<WorkflowNextStepAppService>();
+builder.Services.AddScoped<WorkflowCompletionState>();
 
 // Phase 8 — 回调
 // 1. 注册 ProcessCallbackAppService
@@ -215,23 +215,21 @@ builder.Services.AddScoped<FailedDeliveryAppService>();
 builder.Services.AddScoped<WorkflowMigrationAppService>();
 
 // 2. 注册具名 HttpClient（用于回调业务系统）
-builder.Services.AddHttpClient("BusinessCallback");
-//
-// 说明：
-//   ProcessCallbackAppService 通过 IHttpClientFactory.CreateClient("BusinessCallback")
-//   获取 HttpClient 实例，由 IHttpClientFactory 统一管理连接池
-//   避免直接 new HttpClient() 造成 Socket 耗尽
-//
-// 如果业务系统回调需要公共配置（如基础 URL、超时、重试策略），
-// 可以在此处统一配置，例如：
-//
 builder.Services.AddHttpClient("BusinessCallback", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(30);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    MaxConnectionsPerServer = 64
 });
 builder.Services.AddHttpClient("BusinessCallbackWorker", client =>
 {
     client.Timeout = Timeout.InfiniteTimeSpan;
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    MaxConnectionsPerServer = 64
 });
 builder.Services.AddSingleton<CallbackWorkerTelemetry>();
 builder.Services.AddHostedService<CallbackInboxWorker>();
@@ -242,12 +240,20 @@ builder.Services.AddHttpClient("ProcessMessageCenter", (sp, client) =>
 {
     var options = sp.GetRequiredService<IOptions<ProcessNotificationOptions>>().Value;
     client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    MaxConnectionsPerServer = 32
 });
 
 builder.Services.AddHttpClient("ProcessNotificationAuth", (sp, client) =>
 {
     var options = sp.GetRequiredService<IOptions<ProcessNotificationOptions>>().Value;
     client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    MaxConnectionsPerServer = 16
 });
 //
 // 如果后续引入 Polly 做 HTTP 重试（可选，当前由 Flowable 重试机制兜底），
@@ -255,6 +261,8 @@ builder.Services.AddHttpClient("ProcessNotificationAuth", (sp, client) =>
 // .AddTransientHttpErrorPolicy(p => p.RetryAsync(3));
 
 // Phase 9 — 查询
+builder.Services.AddScoped<WorkflowDisplayNames>();
+builder.Services.AddScoped<WorkflowAuditHistory>();
 builder.Services.AddScoped<ProcessQueryAppService>();
 builder.Services.AddScoped<ProcessOperationsAppService>();
 builder.Services.AddScoped<ProcessNotificationService>();
@@ -303,7 +311,8 @@ app.UseRouting();
 
 app.Use(async (context, next) =>
 {
-    if (context.Request.Path.StartsWithSegments("/health"))
+    if (context.Request.Path.StartsWithSegments("/health")
+        || context.Request.Path.StartsWithSegments("/api/callback"))
     {
         await next();
         return;

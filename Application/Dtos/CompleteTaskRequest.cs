@@ -4,20 +4,6 @@ using FlowableWrapper.Application.Slots;
 
 namespace FlowableWrapper.Application.Dtos
 {
-    /// <summary>
-    /// 完成（审批）任务请求（修正版）
-    ///
-    /// 调用方说明：
-    ///   1. action = Approve 时，框架将 isApproved=true 注入流程变量
-    ///   2. action = Reject 时，rejectReason 必填，框架注入 isApproved=false
-    ///      BPMN 排他网关走 false 分支到 endEvent，Flowable 自然结束，框架不手动删除流程实例
-    ///   3. nextSlotSelections 在当前任务 complete 时一并传入
-    ///      框架通过 SlotVariableConverter 转换为 Flowable 变量
-    ///      Flowable 自动将变量应用到下一节点的 assignee/collection
-    ///   4. taskId 在以下场景必须传入：
-    ///      - 同一用户同时是多个并行节点的处理人（不传会随机取一个）
-    ///      普通单节点 / 会签场景不需要传，框架自动定位
-    /// </summary>
     public class CompleteTaskRequest
     {
         [Required(ErrorMessage = "businessId 不能为空")]
@@ -53,8 +39,7 @@ namespace FlowableWrapper.Application.Dtos
         /// 下一节点选人（Action=Approve 且下一节点有 Slot 时填写）
         /// 框架通过 SlotVariableConverter 转换为 Flowable 变量
         /// </summary>
-        public List<SlotSelection> NextSlotSelections { get; set; }
-            = new List<SlotSelection>();
+        public Dictionary<string, List<string>> NextAssignees { get; set; } = new();
 
         /// <summary>
         /// 业务变量（注入 Flowable，用于网关条件判断）
@@ -97,6 +82,7 @@ namespace FlowableWrapper.Application.Dtos
         /// 指定转派哪个任务（可选）
         /// 并行场景下必传，单节点场景不传时转派该流程下所有待办任务
         /// </summary>
+        [Required(ErrorMessage = "taskId 不能为空")]
         public string TaskId { get; set; }
 
         [Required(ErrorMessage = "newAssignees 不能为空")]

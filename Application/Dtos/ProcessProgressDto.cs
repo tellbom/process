@@ -44,6 +44,7 @@ namespace FlowableWrapper.Application.Dtos
         /// 发起人工号
         /// </summary>
         public string CreatedBy { get; set; }
+        public string? CreatedByName { get; set; }
 
         /// <summary>
         /// 流程开始时间（UTC）
@@ -104,32 +105,19 @@ namespace FlowableWrapper.Application.Dtos
         /// 当前处理人工号（已认领则有值，候选人模式则为 null）
         /// </summary>
         public string Assignee { get; set; }
+        public string? AssigneeName { get; set; }
 
         /// <summary>
         /// 候选人工号列表（多人候选时有值）
         /// </summary>
         public List<string> CandidateUsers { get; set; } = new List<string>();
+        public Dictionary<string, string> CandidateUserNames { get; set; } = new();
 
         /// <summary>
         /// 任务创建时间
         /// </summary>
         public DateTime CreateTime { get; set; }
 
-        /// <summary>
-        /// 当前节点各 slot 的推荐候选人，Key = slotKey，Value = 推荐人员工号列表。
-        /// 来源：RecommendedAssigneesSnapshot[slot.RoleKey]，结果按 slot.SlotKey 返回。
-        /// 与 PendingTaskDto.SlotRecommendedUsers 结构完全一致，前端可统一消费。
-        /// 无推荐配置或当前节点无 slot 时为空字典。
-        /// </summary>
-        public Dictionary<string, List<string>> SlotRecommendedUsers { get; set; }
-            = new Dictionary<string, List<string>>();
-
-        /// <summary>
-        /// 各 slot 的选人范围限制标志，Key = slotKey。
-        /// true = 仅建议从推荐范围内选人（后端记录越界审计，不强拦截）。
-        /// </summary>
-        public Dictionary<string, bool> RestrictToRecommended { get; set; }
-            = new Dictionary<string, bool>();
     }
 
     /// <summary>
@@ -137,6 +125,7 @@ namespace FlowableWrapper.Application.Dtos
     /// </summary>
     public class AuditRecordDto
     {
+        public string? NodeName { get; set; }
         /// <summary>
         /// Flowable 任务 ID；同一节点驳回重走后仍保持唯一。
         /// </summary>
@@ -167,6 +156,7 @@ namespace FlowableWrapper.Application.Dtos
         /// 操作人工号
         /// </summary>
         public string OperatorId { get; set; }
+        public string? OperatorName { get; set; }
 
         /// <summary>
         /// 审批意见
@@ -204,6 +194,7 @@ namespace FlowableWrapper.Application.Dtos
         /// </summary>
         public Dictionary<string, List<string>> RecommendedUsersSnapshot { get; set; }
             = new Dictionary<string, List<string>>();
+        public Dictionary<string, string> RecommendedUserNames { get; set; } = new();
 
         /// <summary>
         /// Restrict-to-recommended flags captured when the task was completed, keyed by slotKey.
@@ -220,5 +211,6 @@ namespace FlowableWrapper.Application.Dtos
         public string SlotKey { get; set; }
         public string Label { get; set; }
         public List<string> Users { get; set; } = new List<string>();
+        public Dictionary<string, string> UserNames { get; set; } = new();
     }
 }

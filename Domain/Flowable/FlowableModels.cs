@@ -23,6 +23,7 @@ namespace FlowableWrapper.Domain.Flowable
 
     public class FlowableTask
     {
+        public string? ExecutionId { get; set; }
         public string Id { get; set; }
         public string Name { get; set; }
         public string ProcessInstanceId { get; set; }

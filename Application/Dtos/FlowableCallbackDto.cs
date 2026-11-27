@@ -108,8 +108,10 @@ namespace FlowableWrapper.Application.Dtos
 
     public class AuditRecordSnapshot
     {
+        public string? NodeName { get; set; }
         public string Action { get; set; } = string.Empty;
         public string OperatorId { get; set; } = string.Empty;
+        public string? OperatorName { get; set; }
         public string Comment { get; set; } = string.Empty;
         public string RejectReason { get; set; } = string.Empty;
         public string RejectCode { get; set; } = string.Empty;

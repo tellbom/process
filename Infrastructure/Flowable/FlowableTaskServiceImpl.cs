@@ -171,6 +171,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
                 Name = r.Name,
                 ProcessInstanceId = r.ProcessInstanceId,
                 ProcessDefinitionId = r.ProcessDefinitionId,
+                ExecutionId = r.ExecutionId,
                 TaskDefinitionKey = r.TaskDefinitionKey,
                 Assignee = r.Assignee,
                 Owner = r.Owner,
@@ -233,6 +234,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
             [JsonPropertyName("name")] public string Name { get; set; }
             [JsonPropertyName("processInstanceId")] public string ProcessInstanceId { get; set; }
             [JsonPropertyName("processDefinitionId")] public string ProcessDefinitionId { get; set; }
+            [JsonPropertyName("executionId")] public string? ExecutionId { get; set; }
             [JsonPropertyName("taskDefinitionKey")] public string TaskDefinitionKey { get; set; }
             [JsonPropertyName("assignee")] public string Assignee { get; set; }
             [JsonPropertyName("owner")] public string Owner { get; set; }

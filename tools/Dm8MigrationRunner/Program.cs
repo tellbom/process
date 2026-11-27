@@ -10,6 +10,16 @@ if (string.IsNullOrWhiteSpace(connectionString))
 
 await using var connection = new DmConnection(connectionString);
 await connection.OpenAsync();
+var schema = Environment.GetEnvironmentVariable("FLOW_DM8_MIGRATION_SCHEMA");
+if (!string.IsNullOrWhiteSpace(schema))
+{
+    if (!Regex.IsMatch(schema, @"\A[A-Z_][A-Z0-9_]*\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+        throw new ArgumentException("FLOW_DM8_MIGRATION_SCHEMA must be a DM8 schema name.");
+
+    await using var setSchema = connection.CreateCommand();
+    setSchema.CommandText = $"SET SCHEMA {schema.ToUpperInvariant()}";
+    await setSchema.ExecuteNonQueryAsync();
+}
 await using (var check = connection.CreateCommand())
 {
     check.CommandText = "SELECT COUNT(*) FROM WORKFLOW_SCHEMA_VERSION WHERE VERSION_NO = :version_no";

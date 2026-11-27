@@ -74,6 +74,7 @@ namespace FlowableWrapper.Application.Dtos
         /// <summary>面向用户展示的业务名称；优先使用业务标题，未提供时回退到业务 ID。</summary>
         public string BusinessDisplayName { get; set; }
         public string CreatedBy { get; set; }
+        public string? CreatedByName { get; set; }
         public DateTime ProcessCreatedTime { get; set; }
         /// <summary>流程实例状态，例如 running。</summary>
         public string ProcessStatus { get; set; }
@@ -85,10 +86,6 @@ namespace FlowableWrapper.Application.Dtos
         /// </summary>
         public string NodeSemantic { get; set; }
 
-        /// <summary>
-        /// Current node role key. Recommendations are keyed by this value.
-        /// </summary>
-        public string RoleKey { get; set; }
 
         /// <summary>发起人针对本流程实例的当前节点详细说明。</summary>
         public string NodeDescription { get; set; }
@@ -97,7 +94,9 @@ namespace FlowableWrapper.Application.Dtos
         public string ActionDescription { get; set; }
 
         public string Assignee { get; set; }
+        public string? AssigneeName { get; set; }
         public string Owner { get; set; }
+        public string? OwnerName { get; set; }
         public DateTime? DueDate { get; set; }
         public bool IsOverdue { get; set; }
 
@@ -115,11 +114,6 @@ namespace FlowableWrapper.Application.Dtos
         /// </summary>
         public string PageUrl { get; set; }
 
-        /// <summary>
-        /// 是否已过不可撤回节点
-        /// true：流程已过收敛点（IsConvergencePoint=true 的节点），不允许撤回
-        /// </summary>
-        public bool IsAfterConvergencePoint { get; set; }
 
         /// <summary>
         /// 任务创建时间
@@ -132,7 +126,6 @@ namespace FlowableWrapper.Application.Dtos
         public int Priority { get; set; }
 
         // 前端可以忽略此字段
-        public List<SlotDefinition> RequiredSlots { get; set; }
 
         
         /// <summary>
@@ -144,6 +137,8 @@ namespace FlowableWrapper.Application.Dtos
         /// 当前节点是否允许转派。只有 true 时前端才展示转派入口。
         /// </summary>
         public bool CanReassign { get; set; }
+        public bool RestrictToRecommended { get; set; }
+        public List<string> AssignmentCandidates { get; set; } = new();
 
 
         /// <summary>
@@ -151,21 +146,7 @@ namespace FlowableWrapper.Application.Dtos
         /// </summary>
         public List<RejectOption> RejectOptions { get; set; }
 
-        /// <summary>
-        /// 当前节点各 slot 的推荐候选人，Key = slotKey，Value = 推荐人员工号列表。
-        /// 来源：RecommendedAssigneesSnapshot[slot.RoleKey]，结果按 slot.SlotKey 索引。
-        /// 前端按 slotKey 读取对应推荐人初始化选人区。
-        /// 无推荐配置或当前节点无 slot 时为空字典。
-        /// </summary>
-        public Dictionary<string, List<string>> SlotRecommendedUsers { get; set; }
-            = new Dictionary<string, List<string>>();
 
-        /// <summary>
-        /// 各 slot 的选人范围限制标志，Key = slotKey。
-        /// true = 仅建议从推荐范围内选人（后端记录越界审计，不强拦截）。
-        /// </summary>
-        public Dictionary<string, bool> RestrictToRecommended { get; set; }
-            = new Dictionary<string, bool>();
     }
 
     /// <summary>

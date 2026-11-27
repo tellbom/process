@@ -11,6 +11,9 @@ namespace FlowableWrapper.Domain.Abstractions
         /// </summary>
         string UserId { get; }
 
+        /// <summary>用户中心提供的显示姓名。</summary>
+        string? UserName { get; }
+
         /// <summary>
         /// 是否已认证
         /// </summary>

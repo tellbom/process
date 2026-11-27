@@ -80,7 +80,7 @@ public class FrontendIntegrationTests
         });
         var es = Proxy<IElasticSearchService>((method, args) => Task.FromResult(new Dictionary<string, ProcessMetadataDocument> { ["round-1"] = Metadata("round-1") }));
         var slots = Proxy<IProcessSlotConfigProvider>((method, args) => Task.FromResult(new Dictionary<string, NodeSemanticInfo>()));
-        var service = new TaskExecutionAppService(null!, tasks, es, slots, null!, null!,
+        var service = new TaskExecutionAppService(null!, tasks, es, slots, null!,
             NullLogger<TaskExecutionAppService>.Instance, null!, null!, null!, Options.Create(new Dm8Options()));
         var result = await service.GetPendingTasksAsync(new GetPendingTasksRequest { EmployeeId = "196045", TaskId = "older-task", PageSize = 2 });
         Assert.Equal(expected, result.Total);
@@ -92,8 +92,8 @@ public class FrontendIntegrationTests
         Assert.Equal("round-1", args![1]);
         return Task.FromResult(new List<ProcessAuditRecord>
         {
-            new() { ProcessInstanceId = "round-1", TaskId = "old-task" },
-            new() { ProcessInstanceId = "round-2", TaskId = "new-task" }
+            new() { ProcessInstanceId = "round-1", TaskId = "old-task", Action = "approve" },
+            new() { ProcessInstanceId = "round-2", TaskId = "new-task", Action = "approve" }
         });
     }
 
@@ -101,7 +101,7 @@ public class FrontendIntegrationTests
     public async Task HistoricListRowCannotTerminateTheLatestApprovalRound()
     {
         var es = Proxy<IElasticSearchService>((method, args) => Task.FromResult(Metadata("round-2")));
-        var service = new ProcessLifecycleAppService(null!, null!, null!, es, null!, null!, null!, null!,
+        var service = new ProcessLifecycleAppService(null!, null!, null!, es, null!, null!,
             Options.Create(new BusinessTypeProcessMapping()), Options.Create(new FlowableWrapper.Infrastructure.Flowable.FlowableOptions()),
             NullLogger<ProcessLifecycleAppService>.Instance, null!, null!, Options.Create(new Dm8Options()));
         var error = await Assert.ThrowsAsync<BusinessException>(() => service.TerminateProcessAsync(
@@ -115,7 +115,21 @@ public class FrontendIntegrationTests
     };
 
     private static ProcessQueryAppService QueryService(IElasticSearchService es, IFlowableTaskService tasks)
-        => new(tasks, es, null!, null!, Options.Create(new Dm8Options()), NullLogger<ProcessQueryAppService>.Instance);
+    {
+        var options = Options.Create(new Dm8Options());
+        var names = WorkflowDisplayNameTests.DisplayNames();
+        var history = Proxy<IFlowableHistoryService>((method, args) =>
+        {
+            Assert.Equal("QueryHistoricTasksAsync", method);
+            Assert.Equal("round-1", ((FlowableHistoricTaskQuery)args![0]!).ProcessInstanceId);
+            return Task.FromResult(new List<FlowableHistoricTask>
+            {
+                new() { Id = "old-task", TaskDefinitionKey = "review", Name = "审签", EndTime = DateTime.UtcNow }
+            });
+        });
+        var audit = new WorkflowAuditHistory(history, es, null!, names, options, NullLogger<WorkflowAuditHistory>.Instance);
+        return new ProcessQueryAppService(tasks, es, null!, null!, options, NullLogger<ProcessQueryAppService>.Instance, audit, names);
+    }
 
     private static T Proxy<T>(Func<string, object?[]?, object?> action) where T : class
     {

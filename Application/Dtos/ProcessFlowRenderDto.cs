@@ -26,6 +26,7 @@ namespace FlowableWrapper.Application.Dtos
         public string BusinessType         { get; set; }
         public string Status               { get; set; }
         public string CreatedBy            { get; set; }
+        public string? CreatedByName { get; set; }
         public DateTime CreatedTime        { get; set; }
         public DateTime? CompletedTime     { get; set; }
 
@@ -102,6 +103,7 @@ namespace FlowableWrapper.Application.Dtos
         /// completed 节点：审批过的人；active 节点：当前处理人
         /// </summary>
         public List<string> Assignees { get; set; } = new();
+        public Dictionary<string, string> AssigneeNames { get; set; } = new();
 
         /// <summary>
         /// 节点完成时间（UTC），active/pending 节点为 null
@@ -165,7 +167,9 @@ namespace FlowableWrapper.Application.Dtos
         public string NodeId         { get; set; }
         public string NodeName       { get; set; }
         public string Assignee       { get; set; }
+        public string? AssigneeName { get; set; }
         public List<string> CandidateUsers { get; set; } = new();
+        public Dictionary<string, string> CandidateUserNames { get; set; } = new();
         public DateTime CreatedAt    { get; set; }
 
         /// <summary>
@@ -184,6 +188,7 @@ namespace FlowableWrapper.Application.Dtos
         public string NodeId       { get; set; }
         public string NodeName     { get; set; }
         public string OperatorId   { get; set; }
+        public string? OperatorName { get; set; }
         public DateTime StartTime  { get; set; }
         public DateTime EndTime    { get; set; }
 

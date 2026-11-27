@@ -11,6 +11,7 @@ using FlowableWrapper.Domain.Flowable;
 using FlowableWrapper.Domain.Services;
 using FlowableWrapper.Domain.Reliability;
 using FlowableWrapper.Configuration;
+using FlowableWrapper.Infrastructure.Caching;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -39,31 +40,40 @@ namespace FlowableWrapper.Application.Services
 
         private readonly IElasticSearchService _esService;
         private readonly IFlowableTaskService _taskService;
-        private readonly IFlowableHistoryService _historyService;
+        private readonly WorkflowAuditHistory _auditHistory;
+        private readonly WorkflowDisplayNames _displayNames;
         private readonly IFlowableRepositoryService _repositoryService;
         private readonly IProcessSlotConfigProvider _slotConfigProvider;
         private readonly ILogger<ProcessFlowRenderAppService> _logger;
         private readonly IWorkflowReliabilityStore _reliabilityStore;
         private readonly Dm8Options _dm8Options;
+        private readonly WorkflowCompletionState? _completionState;
+        private readonly WorkflowDefinitionCache? _definitionCache;
 
         public ProcessFlowRenderAppService(
             IElasticSearchService esService,
             IFlowableTaskService taskService,
-            IFlowableHistoryService historyService,
+            WorkflowAuditHistory auditHistory,
+            WorkflowDisplayNames displayNames,
             IFlowableRepositoryService repositoryService,
             IProcessSlotConfigProvider slotConfigProvider,
             ILogger<ProcessFlowRenderAppService> logger,
             IWorkflowReliabilityStore reliabilityStore,
-            IOptions<Dm8Options> dm8Options)
+            IOptions<Dm8Options> dm8Options,
+            WorkflowCompletionState? completionState = null,
+            WorkflowDefinitionCache? definitionCache = null)
         {
             _esService = esService;
             _taskService = taskService;
-            _historyService = historyService;
+            _auditHistory = auditHistory;
+            _displayNames = displayNames;
             _repositoryService = repositoryService;
             _slotConfigProvider = slotConfigProvider;
             _logger = logger;
             _reliabilityStore = reliabilityStore;
             _dm8Options = dm8Options.Value;
+            _completionState = completionState;
+            _definitionCache = definitionCache;
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -88,7 +98,17 @@ namespace FlowableWrapper.Application.Services
                 if (binding == null || string.IsNullOrWhiteSpace(binding.ProcessInstanceId)
                     || !string.Equals(binding.BusinessId, businessId, StringComparison.OrdinalIgnoreCase))
                     throw new BusinessException("流程实例缺少 DM8 绑定", "PROCESS_BINDING_NOT_FOUND");
-                var projection = await _esService.GetProcessMetadataAsync(binding.ProcessInstanceId);
+                ProcessMetadataDocument? projection = null;
+                try
+                {
+                    projection = await _esService.GetProcessMetadataAsync(binding.ProcessInstanceId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex,
+                        "ES projection unavailable; flow render uses DM8 binding. BusinessId={BusinessId}",
+                        businessId);
+                }
                 metadata = ProcessQueryAppService.MapBinding(binding, projection);
             }
             else
@@ -106,34 +126,22 @@ namespace FlowableWrapper.Application.Services
                 ProcessInstanceId = metadata.ProcessInstanceId
             });
 
-            var auditRecordsTask = _esService.QueryAuditRecordsByBusinessIdAsync(businessId, metadata.ProcessInstanceId);
+            var auditRecordsTask = _auditHistory.ReadAsync(metadata);
 
-            var historicTasksTask = _historyService.QueryHistoricTasksAsync(
-                new FlowableHistoricTaskQuery
-                {
-                    ProcessInstanceId = metadata.ProcessInstanceId,
-                    Finished = true
-                });
-
-            await Task.WhenAll(activeTasksTask, auditRecordsTask, historicTasksTask);
+            await Task.WhenAll(activeTasksTask, auditRecordsTask);
 
             var activeTasks = activeTasksTask.Result;
-            var auditRecords = auditRecordsTask.Result
-                .Where(record => string.Equals(
-                    record.ProcessInstanceId,
-                    metadata.ProcessInstanceId,
-                    StringComparison.Ordinal))
-                .ToList();
-            var historicTasks = historicTasksTask.Result;
+            if (activeTasks.Count == 0 && _completionState != null)
+                await _completionState.SynchronizeAsync(metadata);
+            var (auditRecords, historicTasks, _) = auditRecordsTask.Result;
 
             // ── 获取 BPMN XML ──────────────────────────────────────
-            var bpmnXml = await GetBpmnXmlAsync(metadata.ProcessDefinitionKey, metadata.ProcessDefinitionVersion);
-            if (string.IsNullOrWhiteSpace(bpmnXml))
+            var doc = await GetBpmnDocumentAsync(metadata.ProcessDefinitionKey, metadata.ProcessDefinitionVersion);
+            if (doc == null)
             {
                 _logger.LogWarning(
                     "未找到 BPMN XML: ProcessDefinitionKey={Key}，将返回空节点列表",
                     metadata.ProcessDefinitionKey);
-                bpmnXml = null;
             }
 
             // ── 构建节点和边 ───────────────────────────────────────
@@ -141,9 +149,8 @@ namespace FlowableWrapper.Application.Services
             List<FlowEdgeDto> edges = new();
             List<string> walkedNodeIds = new();
 
-            if (bpmnXml != null)
+            if (doc != null)
             {
-                var doc = XDocument.Parse(bpmnXml);
                 var completedNodeIds = historicTasks
                     .Where(h => h.EndTime.HasValue)
                     .Select(h => h.TaskDefinitionKey)
@@ -165,6 +172,16 @@ namespace FlowableWrapper.Application.Services
 
             // ── 构建 activeTasks 渲染数据 ──────────────────────────
             var activeTaskRenders = await BuildActiveTaskRendersAsync(activeTasks);
+            var names = await _displayNames.ResolveAsync(
+                nodes.SelectMany(node => node.Assignees)
+                    .Concat(activeTaskRenders.SelectMany(task => task.CandidateUsers.Append(task.Assignee))));
+            foreach (var node in nodes)
+                node.AssigneeNames = WorkflowDisplayNames.ForUsers(node.Assignees, names, metadata);
+            foreach (var task in activeTaskRenders)
+            {
+                task.AssigneeName = WorkflowDisplayNames.Get(task.Assignee, names, metadata);
+                task.CandidateUserNames = WorkflowDisplayNames.ForUsers(task.CandidateUsers, names, metadata);
+            }
 
             // ── 构建 completedRecords 渲染数据 ─────────────────────
             var completedRecords = CompletedRecordRenderBuilder.Build(auditRecords, historicTasks);
@@ -181,6 +198,7 @@ namespace FlowableWrapper.Application.Services
                 BusinessType = metadata.BusinessType,
                 Status = metadata.Status,
                 CreatedBy = metadata.CreatedBy,
+                CreatedByName = metadata.CreatedByName,
                 CreatedTime = metadata.CreatedTime,
                 CompletedTime = metadata.CompletedTime,
                 HasRejectHistory = hasRejectHistory,
@@ -582,19 +600,38 @@ namespace FlowableWrapper.Application.Services
             return meta;
         }
 
-        private async Task<string> GetBpmnXmlAsync(string processDefinitionKey, int? version)
+        private async Task<XDocument?> GetBpmnDocumentAsync(string processDefinitionKey, int? version)
         {
             try
             {
-                var definition = version.HasValue
-                    ? await _repositoryService.GetProcessDefinitionByKeyAndVersionAsync(processDefinitionKey, version.Value)
-                    : await _repositoryService.GetLatestProcessDefinitionByKeyAsync(processDefinitionKey);
+                FlowableProcessDefinition? definition;
+                if (version.HasValue && _definitionCache != null)
+                {
+                    definition = await _definitionCache.GetOrLoadVersionedDefinitionAsync(
+                        processDefinitionKey,
+                        version.Value,
+                        () => _repositoryService.GetProcessDefinitionByKeyAndVersionAsync(processDefinitionKey, version.Value));
+                }
+                else
+                {
+                    definition = version.HasValue
+                        ? await _repositoryService.GetProcessDefinitionByKeyAndVersionAsync(processDefinitionKey, version.Value)
+                        : await _repositoryService.GetLatestProcessDefinitionByKeyAsync(processDefinitionKey);
+                }
 
                 if (definition == null)
                 {
                     _logger.LogWarning(
                         "未找到流程定义: {Key}", processDefinitionKey);
                     return null;
+                }
+
+                if (_definitionCache != null)
+                {
+                    var cached = await _definitionCache.GetOrLoadBpmnAsync(
+                        definition.Id,
+                        () => _repositoryService.GetBpmnXmlByDefinitionIdAsync(definition.Id));
+                    return cached.Document;
                 }
 
                 var xml = await _repositoryService
@@ -608,7 +645,7 @@ namespace FlowableWrapper.Application.Services
                     return null;
                 }
 
-                return xml;
+                return XDocument.Parse(xml);
             }
             catch (Exception ex)
             {

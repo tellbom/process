@@ -19,6 +19,7 @@ namespace FlowableWrapper.Application.Dtos
         public string ProcessDefinitionKey { get; set; }
         public string Status               { get; set; }
         public string CreatedBy            { get; set; }
+        public string? CreatedByName { get; set; }
         public DateTime CreatedTime        { get; set; }
         public DateTime? CompletedTime     { get; set; }
     }

@@ -14,10 +14,12 @@ internal static class WorkflowNextStepResolver
     private static readonly XNamespace Flowable = "http://flowable.org/bpmn";
     private static readonly Regex Condition = new(@"^\$\{\s*(?<neg>!)?\s*(?<name>[A-Za-z_]\w*)\s*(?:(?<op>==|!=|>=|<=|>|<)\s*(?<value>true|false|null|-?\d+(?:\.\d+)?|'[^']*'|""[^""]*""))?\s*\}$", RegexOptions.CultureInvariant);
 
-    internal static WorkflowNextStepDto Resolve(string xml, string currentNodeId, Dictionary<string, object> variables, List<SlotDefinition> slots)
+    internal static WorkflowNextStepDto Resolve(string xml, string currentNodeId, Dictionary<string, object> variables)
+        => Resolve(WorkflowArtifactCompiler.Parse(xml), currentNodeId, variables);
+
+    internal static WorkflowNextStepDto Resolve(XDocument doc, string currentNodeId, Dictionary<string, object> variables)
     {
         var result = new WorkflowNextStepDto();
-        var doc = WorkflowArtifactCompiler.Parse(xml);
         var nodes = doc.Descendants().Where(x => x.Name.Namespace == Bpmn && x.Attribute("id") != null)
             .ToDictionary(x => (string)x.Attribute("id")!, StringComparer.Ordinal);
         if (!nodes.TryGetValue(currentNodeId, out var current))
@@ -26,20 +28,8 @@ internal static class WorkflowNextStepResolver
             return result;
         }
         var flows = doc.Descendants(Bpmn + "sequenceFlow").ToList();
-        var allTargets = new Dictionary<string, WorkflowNextNode>();
-        var seenAll = new HashSet<string>();
-        void Collect(XElement node)
-        {
-            var id = (string)node.Attribute("id")!;
-            if (!seenAll.Add(id)) return;
-            if (node.Name == Bpmn + "userTask") { allTargets[id] = Target(node); return; }
-            foreach (var edge in flows.Where(x => (string?)x.Attribute("sourceRef") == id))
-                if (nodes.TryGetValue((string)edge.Attribute("targetRef")!, out var next)) Collect(next);
-        }
-        foreach (var edge in flows.Where(x => (string?)x.Attribute("sourceRef") == currentNodeId))
-            if (nodes.TryGetValue((string)edge.Attribute("targetRef")!, out var next)) Collect(next);
-
         var unresolved = false;
+        var waitingAtBoundary = false;
         var visited = new HashSet<string>();
         void Fail(string message, bool manual = false) { unresolved = true; result.ManualConfigurationRequired |= manual; if (string.IsNullOrEmpty(result.Message)) result.Message = message; }
         WorkflowBranchVariable Variable(string name, string type)
@@ -58,7 +48,7 @@ internal static class WorkflowNextStepResolver
             void Walk(string id)
             {
                 if (!seen.Add(id) || !nodes.TryGetValue(id, out var node)) return;
-                if (node.Name.LocalName is "userTask" or "endEvent")
+                if (WorkflowArtifactCompiler.IsAssignmentNode(node) || node.Name == Bpmn + "endEvent")
                 { names.Add(node.Name.LocalName == "endEvent" ? "结束流程" : (string?)node.Attribute("name") ?? id); return; }
                 foreach (var next in flows.Where(x => (string?)x.Attribute("sourceRef") == id)) Walk((string)next.Attribute("targetRef")!);
             }
@@ -146,12 +136,24 @@ internal static class WorkflowNextStepResolver
             }
             return op switch { "==" => comparison == 0, "!=" => comparison != 0, ">" => comparison > 0, "<" => comparison < 0, ">=" => comparison >= 0, "<=" => comparison <= 0, _ => false };
         }
+        void VisitJoinSuccessors(XElement gateway, bool afterService)
+        {
+            foreach (var edge in flows.Where(x => (string?)x.Attribute("sourceRef") == (string?)gateway.Attribute("id")))
+                if (nodes.TryGetValue((string?)edge.Attribute("targetRef") ?? "", out var next)) Visit(next, afterService);
+        }
         void Visit(XElement node, bool afterService, bool origin = false)
         {
             var id = (string)node.Attribute("id")!;
-            if (!origin && (node.Name == Bpmn + "userTask" || node.Name == Bpmn + "endEvent"))
+            if (!origin && (WorkflowArtifactCompiler.IsAssignmentNode(node) || node.Name == Bpmn + "endEvent"))
             { if (!result.NextNodes.Any(x => x.Id == id)) result.NextNodes.Add(Target(node)); return; }
             if (!visited.Add(id + ":" + afterService)) return;
+            if (!origin && node.Name == Bpmn + "parallelGateway"
+                && flows.Count(edge => (string?)edge.Attribute("targetRef") == id) > 1)
+            {
+                waitingAtBoundary = true;
+                VisitJoinSuccessors(node, afterService);
+                return;
+            }
             if (node.Name.LocalName is "subProcess" or "callActivity" or "eventBasedGateway")
             { Fail("后续包含子流程或事件网关，请在高级配置中按原契约手动办理。", true); return; }
             afterService |= node.Name == Bpmn + "serviceTask" || node.Name == Bpmn + "scriptTask";
@@ -159,6 +161,7 @@ internal static class WorkflowNextStepResolver
             var selected = new List<XElement>();
             var defaultId = (string?)node.Attribute("default");
             var exclusive = node.Name == Bpmn + "exclusiveGateway";
+            if (node.Name == Bpmn + "parallelGateway" && outgoing.Count > 1) result.HasParallelSplit = true;
             if (node.Name != Bpmn + "parallelGateway") DescribeChoices(outgoing, defaultId);
             if (outgoing.Any(x => x.Element(Bpmn + "conditionExpression") != null) && afterService)
             { Fail("分支前有服务或脚本节点，变量可能发生变化，请在高级配置中按原契约手动办理。", true); return; }
@@ -180,30 +183,21 @@ internal static class WorkflowNextStepResolver
         }
         Visit(current, false, true);
         result.Resolved = !unresolved;
+        result.RequiresPresetAssignees = waitingAtBoundary;
         if (result.Resolved)
         {
-            result.Slots = slots.Where(slot =>
-            {
-                var targets = allTargets.Values.Where(x => x.AssigneeVariables.Contains(slot.VariableName)).ToList();
-                return targets.Count == 0 || targets.Any(target => result.NextNodes.Any(x => x.Id == target.Id));
-            }).ToList();
             result.Message = result.NextNodes.Any() ? "下一步：" + string.Join("、", result.NextNodes.Select(x => x.NodeType == "endEvent" ? "结束流程" : x.Name)) : "当前节点之后没有需要办理的人工节点。";
         }
         else { result.NextNodes.Clear(); result.FlowIds.Clear(); }
         return result;
     }
 
-    private static WorkflowNextNode Target(XElement node)
+    private static WorkflowNextNode Target(XElement node) => new()
     {
-        var result = new WorkflowNextNode { Id = (string)node.Attribute("id")!, Name = (string?)node.Attribute("name") ?? (string)node.Attribute("id")!, NodeType = node.Name.LocalName };
-        var expressions = new[] { (string?)node.Attribute(Flowable + "assignee"), (string?)node.Element(Bpmn + "multiInstanceLoopCharacteristics")?.Attribute(Flowable + "collection") };
-        foreach (var expression in expressions.Where(x => !string.IsNullOrWhiteSpace(x)))
-        {
-            var match = Regex.Match(expression!, @"^(?:\$\{\s*)?([A-Za-z_]\w*)(?:\s*\})?$");
-            if (match.Success) result.AssigneeVariables.Add(match.Groups[1].Value);
-        }
-        return result;
-    }
+        Id = (string)node.Attribute("id")!,
+        Name = (string?)node.Attribute("name") ?? (string)node.Attribute("id")!,
+        NodeType = node.Name.LocalName
+    };
 
     private static object? Unwrap(object? value) => value is JsonElement json ? json.ValueKind switch
     { JsonValueKind.True => true, JsonValueKind.False => false, JsonValueKind.Number => json.GetDecimal(), JsonValueKind.String => json.GetString(), JsonValueKind.Null => null, _ => json.GetRawText() } : value;

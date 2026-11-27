@@ -533,6 +533,8 @@ namespace FlowableWrapper.Application.Services
                     {
                         Action = record.Action ?? string.Empty,
                         OperatorId = record.OperatorId ?? string.Empty,
+                        OperatorName = record.OperatorName,
+                        NodeName = record.NodeName,
                         Comment = record.Comment ?? string.Empty,
                         RejectReason = record.RejectReason ?? string.Empty,
                         RejectCode = record.RejectCode ?? string.Empty,
@@ -691,7 +693,7 @@ namespace FlowableWrapper.Application.Services
 
                 httpRequest.Content = JsonContent.Create(payload, options: JsonOptions);
 
-                var response = await httpClient.SendAsync(httpRequest);
+                using var response = await httpClient.SendAsync(httpRequest);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -762,7 +764,7 @@ namespace FlowableWrapper.Application.Services
 
                 httpRequest.Content = JsonContent.Create(payload, options: JsonOptions);
 
-                var response = await httpClient.SendAsync(httpRequest);
+                using var response = await httpClient.SendAsync(httpRequest);
 
                 if (response.IsSuccessStatusCode)
                 {

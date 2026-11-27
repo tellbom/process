@@ -1,8 +1,9 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
 using FlowableWrapper.Application.Dtos;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using System.Collections.Concurrent;
-using System.Diagnostics;
 
 namespace FlowableWrapper.Api.Controllers;
 
@@ -70,6 +71,18 @@ public sealed class TestController : ControllerBase
             records
         });
     }
+
+    [AllowAnonymous]
+    [HttpPost("workbench-callback")]
+    public IActionResult WorkbenchCallback([FromBody] JsonElement payload)
+        => Ok(new
+        {
+            ok = true,
+            receivedAt = DateTime.UtcNow,
+            eventId = Request.Headers["X-Callback-Event-Id"].ToString(),
+            idempotencyKey = Request.Headers["Idempotency-Key"].ToString(),
+            received = payload
+        });
 
     [AllowAnonymous]
     [HttpPost("node-callback")]

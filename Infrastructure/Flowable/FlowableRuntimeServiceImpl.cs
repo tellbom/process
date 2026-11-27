@@ -48,7 +48,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
                 variables = BuildVariableList(variables)
             };
 
-            var response = await _httpClient.PostAsJsonAsync(url, request);
+            using var response = await _httpClient.PostAsJsonAsync(url, request);
             await EnsureSuccessAsync(response, "runtime/process-instances");
 
             var result = await response.Content.ReadFromJsonAsync<JsonElement>();
@@ -75,7 +75,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
             string processInstanceId)
         {
             var url = $"{_baseUrl}/runtime/process-instances/{processInstanceId}";
-            var response = await _httpClient.GetAsync(url);
+            using var response = await _httpClient.GetAsync(url);
             await EnsureSuccessAsync(response, $"runtime/process-instances/{processInstanceId}");
 
             var result2 = await response.Content.ReadFromJsonAsync<JsonElement>();
@@ -101,7 +101,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
         {
             var url =
                 $"{_baseUrl}/runtime/process-instances?businessKey={Uri.EscapeDataString(businessKey)}&start=0&size=10";
-            var response = await _httpClient.GetAsync(url);
+            using var response = await _httpClient.GetAsync(url);
             await EnsureSuccessAsync(response, "runtime/process-instances?businessKey");
             var envelope = await response.Content.ReadFromJsonAsync<JsonElement>();
             if (!envelope.TryGetProperty("data", out var data)
@@ -136,7 +136,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
             if (!string.IsNullOrWhiteSpace(deleteReason))
                 url += $"?deleteReason={Uri.EscapeDataString(deleteReason)}";
 
-            var response = await _httpClient.DeleteAsync(url);
+            using var response = await _httpClient.DeleteAsync(url);
             await EnsureSuccessAsync(response,
                 $"runtime/process-instances/{processInstanceId}");
         }
@@ -158,7 +158,7 @@ namespace FlowableWrapper.Infrastructure.Flowable
                 startActivityIds = new[] { startActivityId }
             };
 
-            var response = await _httpClient.PostAsJsonAsync(url, body);
+            using var response = await _httpClient.PostAsJsonAsync(url, body);
             await EnsureSuccessAsync(response,
                 $"runtime/process-instances/{processInstanceId}/change-state");
 
@@ -260,11 +260,38 @@ namespace FlowableWrapper.Infrastructure.Flowable
         /// nrOfCompletedInstances / nrOfActiveInstances，由此读取。
         /// 若流程已结束或网络失败，返回空字典（调用方捕获异常后降级）。
         /// </summary>
+        public async Task<(int Total, int Completed)?> GetMultiInstanceProgressAsync(string executionId)
+        {
+            var executionPath = $"/runtime/executions/{Uri.EscapeDataString(executionId)}";
+            using var execution = await _httpClient.GetAsync(_baseUrl + executionPath);
+            if (execution.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+            await EnsureSuccessAsync(execution, executionPath);
+            var detail = await execution.Content.ReadFromJsonAsync<JsonElement>();
+            if (!detail.TryGetProperty("parentId", out var parent) || string.IsNullOrEmpty(parent.GetString())) return null;
+            var variablePath = $"/runtime/executions/{Uri.EscapeDataString(parent.GetString()!)}/variables?scope=local";
+            using var response = await _httpClient.GetAsync(_baseUrl + variablePath);
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+            await EnsureSuccessAsync(response, variablePath);
+            var values = await response.Content.ReadFromJsonAsync<JsonElement>();
+            int? completed = null, total = null;
+            foreach (var entry in values.EnumerateArray())
+            {
+                if (!entry.TryGetProperty("value", out var value) || value.ValueKind != JsonValueKind.Number
+                    || !value.TryGetInt32(out var count)) continue;
+                switch (entry.GetProperty("name").GetString())
+                {
+                    case "nrOfInstances": total = count; break;
+                    case "nrOfCompletedInstances": completed = count; break;
+                }
+            }
+            return total > 0 && completed >= 0 ? (total.Value, completed.Value) : null;
+        }
+
         public async Task<Dictionary<string, object>> GetProcessVariablesAsync(
             string processInstanceId)
         {
             var url = $"{_baseUrl}/runtime/process-instances/{processInstanceId}/variables";
-            var response = await _httpClient.GetAsync(url);
+            using var response = await _httpClient.GetAsync(url);
 
             // 404 = 流程已结束，变量不存在，视为空字典
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)

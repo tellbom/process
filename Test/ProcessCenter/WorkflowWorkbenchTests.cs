@@ -26,17 +26,17 @@ public class WorkflowWorkbenchTests
           </process>
         </definitions>
         ";
-    private const string Config = @"[{""taskDefinitionKey"":""review"",""isStarterNode"":true,""roleKey"":""reviewer"",""slots"":[],""customExtension"":{""preserved"":true}}]";
+    private const string Config = @"[{""taskDefinitionKey"":""review"",""canReassign"":true}]";
 
     [Fact]
-    public void CompiledResourceCarriesConfigurationAndPreservesUnrecognizedJson()
+    public void CompiledResourceCarriesSparsePolicies()
     {
-        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = Config });
+        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = Config });
         Assert.True(result.Valid, string.Join(";", result.Issues.Select(x => x.Message)));
         var embedded = WorkflowArtifactCompiler.ReadEmbeddedConfiguration(WorkflowArtifactCompiler.Parse(result.BpmnXml));
-        Assert.Equal(result.SlotConfigJson, embedded);
+        Assert.Equal(result.NodeConfigJson, embedded);
         using var json = JsonDocument.Parse(embedded!);
-        Assert.True(json.RootElement[0].GetProperty("customExtension").GetProperty("preserved").GetBoolean());
+        Assert.True(json.RootElement[0].GetProperty("canReassign").GetBoolean());
         Assert.False(json.RootElement[0].TryGetProperty("callbackUrl", out _));
         var second = WorkflowArtifactCompiler.Compile(new() { BpmnXml = result.BpmnXml });
         Assert.Equal(result.BpmnXml, second.BpmnXml);
@@ -45,23 +45,23 @@ public class WorkflowWorkbenchTests
     [Fact]
     public void ExplicitEmptyCallbackSurvivesRoundTripAndSidecarOverridesEmbedded()
     {
-        var original = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = Config });
-        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = original.BpmnXml, SlotConfigJson = @"[{""taskDefinitionKey"":""review"",""callbackUrl"":null}]" });
-        using var json = JsonDocument.Parse(result.SlotConfigJson);
+        var original = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = Config });
+        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = original.BpmnXml, NodeConfigJson = @"[{""taskDefinitionKey"":""review"",""callbackUrl"":null}]" });
+        using var json = JsonDocument.Parse(result.NodeConfigJson);
         Assert.Equal(JsonValueKind.Null, json.RootElement[0].GetProperty("callbackUrl").ValueKind);
         Assert.Single(WorkflowArtifactCompiler.Parse(result.BpmnXml).Descendants(WorkflowArtifactCompiler.Configuration + "nodeConfigurations"));
     }
 
     [Theory]
     [InlineData("[{\"taskDefinitionKey\":\"missing\"}]", "UNKNOWN_TASK")]
-    [InlineData("[{\"taskDefinitionKey\":\"review\"},{\"taskDefinitionKey\":\"review\"}]", "DUPLICATE_CONFIGURATION")]
+    [InlineData("[{\"taskDefinitionKey\":\"review\"},{\"taskDefinitionKey\":\"review\"}]", "INVALID_CONFIGURATION")]
     [InlineData("[null]", "INVALID_CONFIGURATION")]
     [InlineData("{}", "INVALID_CONFIGURATION")]
-    [InlineData("[{\"taskDefinitionKey\":\"review\",\"canReject\":true}]", "REJECT_OPTIONS_REQUIRED")]
-    [InlineData("[{\"taskDefinitionKey\":\"review\",\"isRejectTarget\":true}]", "INVALID_REJECT_TARGET")]
+    [InlineData("[{\"taskDefinitionKey\":\"review\",\"canReject\":true}]", "INVALID_CONFIGURATION")]
+    [InlineData("[{\"taskDefinitionKey\":\"review\",\"rejectTo\":[\"missing\"]}]", "INVALID_REJECT_TARGET")]
     public void InvalidConfigurationReturnsNodeIssues(string json, string code)
     {
-        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = json });
+        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = json });
         Assert.False(result.Valid);
         Assert.Contains(result.Issues, x => x.Code == code && x.Severity == "error");
     }
@@ -69,7 +69,7 @@ public class WorkflowWorkbenchTests
     [Fact]
     public void DanglingFlowAndDuplicateXmlIdsCannotBeDeployed()
     {
-        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml.Replace("targetRef=\"review\"", "targetRef=\"absent\"").Replace("id=\"end\"", "id=\"review\""), SlotConfigJson = Config });
+        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml.Replace("targetRef=\"review\"", "targetRef=\"absent\"").Replace("id=\"end\"", "id=\"review\""), NodeConfigJson = Config });
         Assert.False(result.Valid);
         Assert.Contains(result.Issues, x => x.Code == "DUPLICATE_ID");
         Assert.Contains(result.Issues, x => x.Code == "INVALID_FLOW_REFERENCE");
@@ -84,18 +84,22 @@ public class WorkflowWorkbenchTests
     }
 
     [Fact]
-    public void SingleUserSlotCannotFeedAMultiInstanceCollection()
+    public void ManagedParallelTaskGetsItsBindingFromBpmn()
     {
-        var xml = Xml.Replace("flowable:assignee=\"${starterAssignee}\"/>", "flowable:assignee=\"${item.asText()}\"><multiInstanceLoopCharacteristics flowable:collection=\"${reviewers}\" flowable:elementVariable=\"item\"/></userTask>");
-        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = xml, SlotConfigJson = @"[{""taskDefinitionKey"":""review"",""slots"":[{""slotKey"":""next"",""roleKey"":""reviewer"",""variableName"":""reviewers"",""mode"":""single""}]}]" });
-        Assert.False(result.Valid);
-        Assert.Contains(result.Issues, issue => issue.Code == "SLOT_COLLECTION_MODE_MISMATCH");
+        var xml = Xml.Replace("<endEvent id=\"end\"/>",
+            "<userTask id=\"joint\"><multiInstanceLoopCharacteristics isSequential=\"false\"/></userTask><endEvent id=\"end\"/>");
+        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = xml, NodeConfigJson = Config });
+        Assert.True(result.Valid, string.Join(";", result.Issues.Select(x => x.Message)));
+        var node = WorkflowArtifactCompiler.ReadNodeMap(WorkflowArtifactCompiler.Parse(result.BpmnXml))["joint"];
+        Assert.Equal("multiple", node.Assignment!.Mode);
+        Assert.StartsWith("assignees_", node.Assignment.VariableName);
+        Assert.DoesNotContain("assignees_", result.NodeConfigJson);
     }
 
     [Fact]
     public async Task EmbeddedConfigurationIsReadFromExactFlowableDefinitionWithoutConsultingProjection()
     {
-        var artifact = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = Config });
+        var artifact = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = Config });
         var repository = Proxy<IFlowableRepositoryService>((method, args) => method switch
         {
             "GetProcessDefinitionByKeyAndVersionAsync" => Task.FromResult(new FlowableProcessDefinition { Id = "workbench_test:12:engine", Key = "workbench_test", Version = 12 }),
@@ -107,14 +111,14 @@ public class WorkflowWorkbenchTests
         var deployment = new BpmnDeploymentAppService(repository, es, store, null!, null!, Options.Create(new Dm8Options { Enabled = true }), NullLogger<BpmnDeploymentAppService>.Instance);
         var provider = new Dm8ProcessSlotConfigProvider(store, es, Options.Create(new Dm8Options { Enabled = true }), NullLogger<Dm8ProcessSlotConfigProvider>.Instance, repository, deployment);
         var map = await provider.GetNodeSemanticMapAsync("workbench_test", 12);
-        Assert.Equal("reviewer", map["review"].RoleKey);
+        Assert.True(map["review"].CanReassign);
         Assert.True(map["review"].IsStarterNode);
     }
 
     [Fact]
     public async Task WorkbenchAssetReadsEngineResourceWithoutProjection()
     {
-        var artifact = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = Config });
+        var artifact = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = Config });
         var repository = Proxy<IFlowableRepositoryService>((method, _) => method switch
         {
             "GetLatestProcessDefinitionByKeyAsync" => Task.FromResult(new FlowableProcessDefinition { Id = "workbench_test:13:engine", Key = "workbench_test", Version = 13 }),
@@ -123,27 +127,14 @@ public class WorkflowWorkbenchTests
         });
         var service = new WorkflowWorkbenchAppService(repository, null!, null!);
         var asset = await service.GetArtifactAsync("workbench_test");
-        Assert.Equal("flowable", asset.ConfigurationSource);
-        Assert.Equal(artifact.SlotConfigJson, asset.SlotConfigJson);
-    }
-
-    [Fact]
-    public void ExistingPairedProcessFilesPassCrossArtifactValidation()
-    {
-        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../bpmn"));
-        foreach (var file in Directory.EnumerateFiles(root, "*.bpmn", SearchOption.AllDirectories))
-        {
-            var json = Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + "_slot.json");
-            var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = File.ReadAllText(file), SlotConfigJson = File.Exists(json) ? File.ReadAllText(json) : null });
-            Assert.True(result.Valid, Path.GetFileName(file) + ": " + string.Join("; ", result.Issues.Where(x => x.Severity == "error").Select(x => x.ElementId + " " + x.Message)));
-        }
+        Assert.Equal(artifact.NodeConfigJson, asset.NodeConfigJson);
     }
 
     [Fact]
     public async Task RunnerReadsTheTasksExactDefinitionAfterOverwrite()
     {
-        var config = Config.Replace("\"customExtension\"", "\"inputHints\":[{\"name\":\"decision\",\"stage\":\"complete\",\"description\":\"true / false\"}],\"customExtension\"");
-        var artifact = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = config });
+        var config = @"[{""taskDefinitionKey"":""review"",""inputHints"":[{""name"":""decision"",""stage"":""complete""}]}]";
+        var artifact = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = config });
         var repository = Proxy<IFlowableRepositoryService>((method, args) => method switch
         {
             "GetProcessDefinitionByKeyAndVersionAsync" when args![0]!.Equals("workbench_test") && args[1]!.Equals(4)
@@ -154,7 +145,7 @@ public class WorkflowWorkbenchTests
         var service = new WorkflowWorkbenchAppService(repository, null!, null!);
         var result = await service.GetArtifactAsync("workbench_test", 4);
         Assert.Equal(4, result.Definition.Version);
-        using var json = JsonDocument.Parse(result.SlotConfigJson);
+        using var json = JsonDocument.Parse(result.NodeConfigJson);
         Assert.Equal("decision", json.RootElement[0].GetProperty("inputHints")[0].GetProperty("name").GetString());
         await Assert.ThrowsAsync<BusinessException>(() => service.GetArtifactAsync("workbench_test", 0));
     }
@@ -166,9 +157,9 @@ public class WorkflowWorkbenchTests
     [InlineData("[{\"name\":\"flag\",\"stage\":\"unknown\"}]")]
     public void InvalidInputHintsCannotBePublished(string hints)
     {
-        var config = Config.Replace("\"customExtension\"", "\"inputHints\":" + hints + ",\"customExtension\"");
-        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, SlotConfigJson = config });
-        Assert.Contains(result.Issues, issue => issue.Code == "INVALID_INPUT_HINT");
+        var config = "[{\"taskDefinitionKey\":\"review\",\"inputHints\":" + hints + "}]";
+        var result = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = config });
+        Assert.Contains(result.Issues, issue => issue.Code == "INVALID_CONFIGURATION");
         Assert.False(result.Valid);
     }
 
@@ -214,6 +205,74 @@ public class WorkflowWorkbenchTests
         var method = typeof(ProcessCallbackAppService).GetMethod("BuildNodeCallbackContextAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         await (Task)method.Invoke(service, new object?[] { "old-round", "business", "workbench_test", "review", new ProcessMetadataDocument { ProcessDefinitionKey = "workbench_test" } })!;
         Assert.Equal("old-round", observedInstance);
+    }
+
+    [Fact]
+    public void SparseConfigurationAllowsEmptyArrayAndOmitsStarterPlaceholder()
+    {
+        var emptyResult = WorkflowArtifactCompiler.Compile(new() { BpmnXml = Xml, NodeConfigJson = "[]" });
+        Assert.True(emptyResult.Valid, string.Join(";", emptyResult.Issues.Select(x => x.Message)));
+        Assert.Equal("[]", emptyResult.NodeConfigJson);
+        var emptyMap = WorkflowArtifactCompiler.ReadNodeMap(WorkflowArtifactCompiler.Parse(emptyResult.BpmnXml));
+        Assert.True(emptyMap["review"].IsStarterNode);
+
+        var twoTaskXml = @"
+        <definitions xmlns=""http://www.omg.org/spec/BPMN/20100524/MODEL"" xmlns:flowable=""http://flowable.org/bpmn"" targetNamespace=""urn:test"">
+          <process id=""workbench_two_step"" name=""两步测试"" isExecutable=""true"">
+            <startEvent id=""start""/>
+            <userTask id=""review"" flowable:assignee=""${starterAssignee}""/>
+            <userTask id=""approve""/>
+            <endEvent id=""end""/>
+            <sequenceFlow id=""f1"" sourceRef=""start"" targetRef=""review""/>
+            <sequenceFlow id=""f2"" sourceRef=""review"" targetRef=""approve""/>
+            <sequenceFlow id=""f3"" sourceRef=""approve"" targetRef=""end""/>
+          </process>
+        </definitions>";
+        var sparseConfig = @"[{""taskDefinitionKey"":""approve"",""rejectTo"":[""review""]}]";
+        var twoStepResult = WorkflowArtifactCompiler.Compile(new() { BpmnXml = twoTaskXml, NodeConfigJson = sparseConfig });
+        Assert.True(twoStepResult.Valid, string.Join(";", twoStepResult.Issues.Select(x => x.Message)));
+        var twoStepMap = WorkflowArtifactCompiler.ReadNodeMap(WorkflowArtifactCompiler.Parse(twoStepResult.BpmnXml));
+        Assert.True(twoStepMap["review"].IsStarterNode);
+        Assert.False(twoStepMap["approve"].IsStarterNode);
+        Assert.True(twoStepMap["approve"].CanReject);
+        Assert.Single(twoStepMap["approve"].RejectOptions);
+        Assert.Equal("review", twoStepMap["approve"].RejectOptions[0].RejectCode);
+    }
+
+    [Fact]
+    public void DuplicateExclusiveBranchConditionCannotBePublished()
+    {
+        static string BuildBranchXml(string secondCondition) => $@"
+        <definitions xmlns=""http://www.omg.org/spec/BPMN/20100524/MODEL""
+                     xmlns:xsi=""http://www.w3.org/2001/XMLSchema-instance""
+                     xmlns:flowable=""http://flowable.org/bpmn""
+                     targetNamespace=""urn:test"">
+          <process id=""dup_branch_test"" name=""分支重复测试"" isExecutable=""true"">
+            <startEvent id=""start""/>
+            <userTask id=""review"" flowable:assignee=""${{starterAssignee}}""/>
+            <exclusiveGateway id=""gw""/>
+            <userTask id=""yesTask"" name=""联合主席审批""/>
+            <userTask id=""noTask"" name=""主管审批""/>
+            <endEvent id=""end""/>
+            <sequenceFlow id=""f1"" sourceRef=""start"" targetRef=""review""/>
+            <sequenceFlow id=""f2"" sourceRef=""review"" targetRef=""gw""/>
+            <sequenceFlow id=""flowYes"" name=""是"" sourceRef=""gw"" targetRef=""yesTask"">
+              <conditionExpression xsi:type=""bpmn:tFormalExpression"">${{ac == true}}</conditionExpression>
+            </sequenceFlow>
+            <sequenceFlow id=""flowNo"" name=""否"" sourceRef=""gw"" targetRef=""noTask"">
+              <conditionExpression xsi:type=""bpmn:tFormalExpression"">{secondCondition}</conditionExpression>
+            </sequenceFlow>
+            <sequenceFlow id=""f3"" sourceRef=""yesTask"" targetRef=""end""/>
+            <sequenceFlow id=""f4"" sourceRef=""noTask"" targetRef=""end""/>
+          </process>
+        </definitions>";
+
+        var dupResult = WorkflowArtifactCompiler.Compile(new() { BpmnXml = BuildBranchXml("${ac==true}"), NodeConfigJson = "[]" });
+        Assert.False(dupResult.Valid);
+        Assert.Contains(dupResult.Issues, x => x.Code == "DUPLICATE_BRANCH_CONDITION" && x.ElementId == "flowNo" && x.Severity == "error");
+
+        var distinctResult = WorkflowArtifactCompiler.Compile(new() { BpmnXml = BuildBranchXml("${ac == false}"), NodeConfigJson = "[]" });
+        Assert.True(distinctResult.Valid, string.Join(";", distinctResult.Issues.Select(x => x.Message)));
     }
 
     private static T Proxy<T>(Func<string, object?[]?, object?> handler) where T : class

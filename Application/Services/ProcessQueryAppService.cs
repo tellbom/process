@@ -30,7 +30,7 @@ namespace FlowableWrapper.Application.Services
     ///   当前活动节点 / assignee / candidateUsers
     ///     → Flowable TaskService 实时查询（执行态真相，不缓存）
     ///   历史审批记录 / 操作人 / 审批意见
-    ///     → ES ProcessAuditRecord（流程中心写入的审计数据）
+    ///     → Flowable 历史任务校验，DM8 和 ES 提供审签明细
     ///
     /// 此服务严格只读，不调用任何写入操作
     /// </summary>
@@ -42,6 +42,9 @@ namespace FlowableWrapper.Application.Services
         private readonly ILogger<ProcessQueryAppService> _logger;
         private readonly IWorkflowReliabilityStore _reliabilityStore;
         private readonly Dm8Options _dm8Options;
+        private readonly WorkflowAuditHistory _auditHistory;
+        private readonly WorkflowDisplayNames _displayNames;
+        private readonly WorkflowCompletionState? _completionState;
 
         public ProcessQueryAppService(
             IFlowableTaskService taskService,
@@ -49,7 +52,10 @@ namespace FlowableWrapper.Application.Services
             IProcessSlotConfigProvider slotConfigProvider,
             IWorkflowReliabilityStore reliabilityStore,
             IOptions<Dm8Options> dm8Options,
-            ILogger<ProcessQueryAppService> logger)
+            ILogger<ProcessQueryAppService> logger,
+            WorkflowAuditHistory auditHistory,
+            WorkflowDisplayNames displayNames,
+            WorkflowCompletionState? completionState = null)
         {
             _taskService = taskService;
             _esService = esService;
@@ -57,6 +63,9 @@ namespace FlowableWrapper.Application.Services
             _reliabilityStore = reliabilityStore;
             _dm8Options = dm8Options.Value;
             _logger = logger;
+            _auditHistory = auditHistory;
+            _displayNames = displayNames;
+            _completionState = completionState;
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -69,7 +78,7 @@ namespace FlowableWrapper.Application.Services
         /// 返回：
         ///   - 流程基本信息（来自 ES）
         ///   - 当前活动节点列表（来自 Flowable，实时）
-        ///   - 历史审批记录（来自 ES ProcessAuditRecord）
+        ///   - 历史审批记录（由 Flowable 历史确认，补充 DM8 与 ES 的操作明细）
         ///
         /// 流程已结束时 currentNodes 为空列表，不报错
         /// </summary>
@@ -89,24 +98,21 @@ namespace FlowableWrapper.Application.Services
                 ProcessInstanceId = metadata.ProcessInstanceId
             });
 
-            var auditRecordsTask = _esService.QueryAuditRecordsByBusinessIdAsync(businessId, metadata.ProcessInstanceId);
+            var auditRecordsTask = _auditHistory.ReadAsync(metadata);
 
             await Task.WhenAll(currentTasksTask, auditRecordsTask);
 
             var currentTasks = currentTasksTask.Result;
-            var auditRecords = auditRecordsTask.Result
-                .Where(record => string.Equals(
-                    record.ProcessInstanceId,
-                    metadata.ProcessInstanceId,
-                    StringComparison.Ordinal))
-                .ToList();
+            if (currentTasks.Count == 0 && _completionState != null)
+                await _completionState.SynchronizeAsync(metadata);
+            var (auditRecords, _, auditUserNames) = auditRecordsTask.Result;
 
             // ── 当前节点：补充 nodeSemantic / pageCode / candidateUsers / 推荐人 ──
             var currentNodes = await BuildCurrentNodesAsync(
                 currentTasks, metadata.ProcessDefinitionKey, metadata);
 
             // ── 审批历史：映射为 DTO ───────────────────────────────
-            var auditHistory = auditRecords.Select(MapAuditRecord).ToList();
+            var auditHistory = auditRecords.Select(record => MapAuditRecord(record, auditUserNames, metadata)).ToList();
 
             return new ProcessProgressDto
             {
@@ -116,6 +122,7 @@ namespace FlowableWrapper.Application.Services
                 BusinessType = metadata.BusinessType,
                 Status = metadata.Status,
                 CreatedBy = metadata.CreatedBy,
+                CreatedByName = metadata.CreatedByName,
                 CreatedTime = metadata.CreatedTime,
                 CompletedTime = metadata.CompletedTime,
                 CurrentNodes = currentNodes,
@@ -139,16 +146,8 @@ namespace FlowableWrapper.Application.Services
                 throw new BusinessException("businessId 不能为空");
 
             var metadata = await GetMetadataAsync(request.BusinessId, request.ProcessInstanceId);
-            var records = await _esService.QueryAuditRecordsByBusinessIdAsync(
-                request.BusinessId, metadata.ProcessInstanceId);
-
-            return records
-                .Where(record => string.Equals(
-                    record.ProcessInstanceId,
-                    metadata.ProcessInstanceId,
-                    StringComparison.Ordinal))
-                .Select(MapAuditRecord)
-                .ToList();
+            var (records, _, names) = await _auditHistory.ReadAsync(metadata);
+            return records.Select(record => MapAuditRecord(record, names, metadata)).ToList();
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -204,6 +203,7 @@ namespace FlowableWrapper.Application.Services
                     ProcessDefinitionKey = m.ProcessDefinitionKey,
                     Status = m.Status,
                     CreatedBy = m.CreatedBy,
+                    CreatedByName = m.CreatedByName,
                     CreatedTime = m.CreatedTime,
                     CompletedTime = m.CompletedTime
                 }).ToList(),
@@ -233,6 +233,7 @@ namespace FlowableWrapper.Application.Services
             if (_dm8Options.Enabled)
             {
                 var authoritative = await GetMetadataByBusinessIdAsync(businessId);
+                if (_completionState != null) await _completionState.SynchronizeAsync(authoritative);
                 return new ProcessListItemDto
                 {
                     ProcessInstanceId = authoritative.ProcessInstanceId,
@@ -242,6 +243,7 @@ namespace FlowableWrapper.Application.Services
                         authoritative.ProcessDefinitionKey,
                     Status = authoritative.Status,
                     CreatedBy = authoritative.CreatedBy,
+                    CreatedByName = authoritative.CreatedByName,
                     CreatedTime = authoritative.CreatedTime,
                     CompletedTime = authoritative.CompletedTime
                 };
@@ -271,6 +273,7 @@ namespace FlowableWrapper.Application.Services
             if (metadata == null)
                 throw new BusinessException($"未找到 businessId 对应的流程: {businessId}");
 
+            if (_completionState != null) await _completionState.SynchronizeAsync(metadata);
             return new ProcessListItemDto
             {
                 ProcessInstanceId = metadata.ProcessInstanceId,
@@ -279,6 +282,7 @@ namespace FlowableWrapper.Application.Services
                 ProcessDefinitionKey = metadata.ProcessDefinitionKey,
                 Status = metadata.Status,
                 CreatedBy = metadata.CreatedBy,
+                CreatedByName = metadata.CreatedByName,
                 CreatedTime = metadata.CreatedTime,
                 CompletedTime = metadata.CompletedTime
             };
@@ -428,6 +432,7 @@ namespace FlowableWrapper.Application.Services
             projection.BusinessType = binding.BusinessType;
             projection.BusinessTitle = binding.BusinessTitle;
             projection.CreatedBy = binding.CreatedBy;
+            projection.CreatedByName = binding.CreatedByName;
             projection.CreatedTime = binding.CreatedAt;
             projection.CompletedTime = binding.CompletedAt;
             projection.ProcessDefinitionKey = binding.ProcessDefinitionKey;
@@ -442,7 +447,7 @@ namespace FlowableWrapper.Application.Services
             BusinessType = metadata.BusinessType, BusinessTitle = metadata.BusinessTitle,
             ApprovalRound = metadata.ApprovalRound, ProcessDefinitionKey = metadata.ProcessDefinitionKey,
             ProcessDefinitionVersion = metadata.ProcessDefinitionVersion, Status = metadata.Status,
-            CreatedBy = metadata.CreatedBy, CreatedTime = metadata.CreatedTime, CompletedTime = metadata.CompletedTime
+            CreatedBy = metadata.CreatedBy, CreatedByName = metadata.CreatedByName, CreatedTime = metadata.CreatedTime, CompletedTime = metadata.CompletedTime
         };
 
         /// <summary>
@@ -496,10 +501,11 @@ namespace FlowableWrapper.Application.Services
             });
 
             var taskWithCandidates = await Task.WhenAll(candidateTasks);
-
             // 推荐人快照（来自实例 metadata，启动时固化）
             var recommendedSnapshot = metadata?.RecommendedAssigneesSnapshot
                 ?? new Dictionary<string, List<string>>();
+            var names = await _displayNames.ResolveAsync(taskWithCandidates.SelectMany(item =>
+                item.Item2.Append(item.Item1.Assignee)).Concat(recommendedSnapshot.Values.SelectMany(users => users)));
 
             return taskWithCandidates.Select(tc =>
             {
@@ -507,30 +513,6 @@ namespace FlowableWrapper.Application.Services
                 semanticMap.TryGetValue(task.TaskDefinitionKey, out var nodeInfo);
 
                 // ── 按 slot 维度组装推荐人与选人范围限制 ──────────
-                // 查询链：nodeInfo.Slots -> slot.RoleKey -> snapshot -> slotRecommendedUsers[slot.SlotKey]
-                // Key 统一为 slotKey，与 PendingTaskDto.SlotRecommendedUsers 对齐
-                var slotRecommendedUsers = new Dictionary<string, List<string>>();
-                var restrictMap = new Dictionary<string, bool>();
-
-                if (nodeInfo?.Slots != null)
-                {
-                    foreach (var slot in nodeInfo.Slots)
-                    {
-                        if (string.IsNullOrWhiteSpace(slot.RoleKey))
-                            throw new BusinessException(
-                                $"节点 [{task.TaskDefinitionKey}] Slot [{slot.SlotKey}] roleKey 不能为空",
-                                "SLOT_ROLE_KEY_REQUIRED");
-
-                        restrictMap[slot.SlotKey] = slot.RestrictToRecommended;
-
-                        if (recommendedSnapshot.TryGetValue(slot.RoleKey, out var slotUsers)
-                            && slotUsers?.Any() == true)
-                        {
-                            slotRecommendedUsers[slot.SlotKey] = slotUsers;
-                        }
-                    }
-                }
-
                 return new CurrentNodeDto
                 {
                     TaskId            = task.Id,
@@ -539,10 +521,11 @@ namespace FlowableWrapper.Application.Services
                     NodeSemantic      = nodeInfo?.NodeSemantic,
                     PageCode          = nodeInfo?.PageCode,
                     Assignee          = task.Assignee,
+                    AssigneeName      = WorkflowDisplayNames.Get(task.Assignee, names, metadata),
                     CandidateUsers    = candidates,
+                    CandidateUserNames = WorkflowDisplayNames.ForUsers(candidates, names, metadata),
                     CreateTime        = task.CreateTime,
-                    SlotRecommendedUsers  = slotRecommendedUsers,
-                    RestrictToRecommended = restrictMap
+
                 };
             }).ToList();
         }
@@ -550,7 +533,8 @@ namespace FlowableWrapper.Application.Services
         /// <summary>
         /// 将 ProcessAuditRecord 映射为 AuditRecordDto
         /// </summary>
-        private static AuditRecordDto MapAuditRecord(ProcessAuditRecord record)
+        private static AuditRecordDto MapAuditRecord(
+            ProcessAuditRecord record, IReadOnlyDictionary<string, string> names, ProcessMetadataDocument metadata)
         {
             return new AuditRecordDto
             {
@@ -560,6 +544,8 @@ namespace FlowableWrapper.Application.Services
                 PageCode = record.PageCode,
                 Action = record.Action,
                 OperatorId = record.OperatorId,
+                OperatorName = record.OperatorName,
+                NodeName = record.NodeName,
                 Comment = record.Comment,
                 RejectReason = record.RejectReason,
                 RejectCode = record.RejectCode,
@@ -570,9 +556,13 @@ namespace FlowableWrapper.Application.Services
                     {
                         SlotKey = s.SlotKey,
                         Label = s.Label,
-                        Users = s.Users
+                        Users = s.Users,
+                        UserNames = WorkflowDisplayNames.ForUsers(s.Users, names, metadata)
                     }).ToList() ?? new List<SlotSelectionRecordDto>(),
                 HasOutOfRecommendedRange = record.HasOutOfRecommendedRange,
+                RecommendedUserNames = WorkflowDisplayNames.ForUsers(
+                    record.RecommendedUsersSnapshot?.Values.SelectMany(users => users) ?? Enumerable.Empty<string>(),
+                    names, metadata),
                 RecommendedUsersSnapshot = record.RecommendedUsersSnapshot
                     ?? new Dictionary<string, List<string>>(),
                 RestrictToRecommendedSnapshot = record.RestrictToRecommendedSnapshot

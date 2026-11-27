@@ -3,9 +3,8 @@ namespace FlowableWrapper.Test.ProcessCenter;
 public sealed class PortalContentApprovalWorkflow
 {
     public const string BusinessType = "portal_content_approval";
-    public const string StarterRoleKey = "portal_content_starter";
-    public const string LeaderRoleKey = "portal_content_leader";
-    public const string LeaderSlotKey = "portal_leader";
+    public const string StarterNodeId = "ut01_starter_submit";
+    public const string LeaderNodeId = "ut02_leader_approve";
 
     private readonly ProcessCenterClient _client;
 
@@ -27,31 +26,9 @@ public sealed class PortalContentApprovalWorkflow
         {
             BusinessType = BusinessType,
             BusinessId = businessId,
-            InitialSlotSelections =
+            NodeAssignments =
             {
-                new SlotSelection { SlotKey = LeaderSlotKey, Users = leaders }
-            },
-            BusinessVariables =
-            {
-                ["starterAssignee"] = starterEmployeeId
-            },
-            AssigneeContract = new AssigneeContract
-            {
-                Roles =
-                {
-                    new RoleAssignment
-                    {
-                        RoleKey = StarterRoleKey,
-                        Mode = "single",
-                        Users = new List<string> { starterEmployeeId }
-                    },
-                    new RoleAssignment
-                    {
-                        RoleKey = LeaderRoleKey,
-                        Mode = "multiple",
-                        Users = leaders
-                    }
-                }
+                [LeaderNodeId] = new() { Candidates = leaders, DefaultUsers = leaders }
             },
             Callback = new CallbackConfig
             {
@@ -82,10 +59,7 @@ public sealed class PortalContentApprovalWorkflow
             EmployeeId = starterEmployeeId,
             Action = ApprovalAction.Approve,
             Comment = comment ?? "发起人提交门户资讯审批",
-            NextSlotSelections =
-            {
-                new SlotSelection { SlotKey = LeaderSlotKey, Users = leaders }
-            }
+            NextAssignees = { [LeaderNodeId] = leaders }
         };
 
         return await _client.CompleteTaskAsync(
@@ -106,9 +80,11 @@ public sealed class PortalContentApprovalWorkflow
             processCompletedCallbackUrl,
             cancellationToken);
 
+        var pending = await _client.GetPendingTasksAsync(starterEmployeeId, BusinessType, cancellationToken: cancellationToken);
+        var first = pending.Items.Single(task => task.ProcessInstanceId == start.ProcessInstanceId && task.TaskDefinitionKey == StarterNodeId);
         var complete = await CompleteStarterNodeAsync(
             start.BusinessId,
-            start.FirstTaskId,
+            first.TaskId,
             starterEmployeeId,
             leaderEmployeeIds,
             cancellationToken: cancellationToken);
@@ -149,7 +125,7 @@ public sealed class PortalContentApprovalWorkflow
             TaskId = leaderTaskId,
             EmployeeId = leaderEmployeeId,
             Action = ApprovalAction.Reject,
-            RejectCode = "TO_STARTER",
+            RejectCode = StarterNodeId,
             RejectReason = rejectReason,
             Comment = rejectReason
         };

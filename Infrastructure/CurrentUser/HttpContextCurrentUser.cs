@@ -22,27 +22,29 @@ namespace FlowableWrapper.Infrastructure.CurrentUser
             _jwtOptions = jwtOptions.Value;
         }
 
-        public string UserId
-        {
-            get
-            {
-                var context = _httpContextAccessor.HttpContext;
-                if (context == null) return null;
+        public string UserId =>
+            FindClaim(_jwtOptions.UseridClaim, _jwtOptions.FallbackUseridClaims);
 
-                var userId = context.User?.FindFirstValue(_jwtOptions.UseridClaim);
-                if (!string.IsNullOrWhiteSpace(userId)) return userId;
-
-                foreach (var claim in _jwtOptions.FallbackUseridClaims)
-                {
-                    userId = context.User?.FindFirstValue(claim);
-                    if (!string.IsNullOrWhiteSpace(userId)) return userId;
-                }
-
-                return null;
-            }
-        }
+        public string? UserName =>
+            FindClaim(_jwtOptions.UserNameClaim, _jwtOptions.FallbackUserNameClaims, 128);
 
         public bool IsAuthenticated =>
             !string.IsNullOrWhiteSpace(UserId);
+
+        private string? FindClaim(string primary, IEnumerable<string> fallbacks, int? maxLength = null)
+        {
+            var principal = _httpContextAccessor.HttpContext?.User;
+            if (principal?.Identity?.IsAuthenticated != true) return null;
+
+            foreach (var claim in fallbacks.Prepend(primary))
+            {
+                if (string.IsNullOrWhiteSpace(claim)) continue;
+                var value = principal.FindFirstValue(claim)?.Trim();
+                if (!string.IsNullOrWhiteSpace(value) && (!maxLength.HasValue || value.Length <= maxLength.Value))
+                    return value;
+            }
+
+            return null;
+        }
     }
 }

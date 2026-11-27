@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using FlowableWrapper.Application.Dtos;
 using FlowableWrapper.Application.Slots;
 using FlowableWrapper.Configuration;
@@ -14,6 +15,7 @@ using FlowableWrapper.Domain.ElasticSearch;
 using FlowableWrapper.Domain.Flowable;
 using FlowableWrapper.Domain.Reliability;
 using FlowableWrapper.Domain.Services;
+using FlowableWrapper.Infrastructure.Caching;
 using FlowableWrapper.Infrastructure.Flowable;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -48,8 +50,6 @@ namespace FlowableWrapper.Application.Services
         private readonly IFlowableRepositoryService _repositoryService;
         private readonly IElasticSearchService _esService;
         private readonly IProcessSlotConfigProvider _slotConfigProvider;
-        private readonly SlotVariableConverter _slotConverter;
-        private readonly AssigneeContractConverter _assigneeContractConverter;
         private readonly ICurrentUser _currentUser;
         private readonly BusinessTypeProcessMapping _businessTypeMapping;
         private readonly FlowableOptions _flowableOptions;
@@ -57,6 +57,8 @@ namespace FlowableWrapper.Application.Services
         private readonly IDistributedLockService _distributedLockService;
         private readonly IWorkflowReliabilityStore _reliabilityStore;
         private readonly Dm8Options _dm8Options;
+        private readonly WorkflowDefinitionCache? _definitionCache;
+        private readonly JwtOptions _jwtOptions;
 
         public ProcessLifecycleAppService(
             IFlowableRuntimeService runtimeService,
@@ -64,23 +66,21 @@ namespace FlowableWrapper.Application.Services
             IFlowableRepositoryService repositoryService,
             IElasticSearchService esService,
             IProcessSlotConfigProvider slotConfigProvider,
-            SlotVariableConverter slotConverter,
-            AssigneeContractConverter assigneeContractConverter,
             ICurrentUser currentUser,
             IOptions<BusinessTypeProcessMapping> businessTypeMapping,
             IOptions<FlowableOptions> flowableOptions,
             ILogger<ProcessLifecycleAppService> logger,
             IDistributedLockService distributedLockService,
             IWorkflowReliabilityStore reliabilityStore,
-            IOptions<Dm8Options> dm8Options)
+            IOptions<Dm8Options> dm8Options,
+            WorkflowDefinitionCache? definitionCache = null,
+            IOptions<JwtOptions>? jwtOptions = null)
         {
             _runtimeService       = runtimeService;
             _taskService          = taskService;
             _repositoryService    = repositoryService;
             _esService            = esService;
             _slotConfigProvider   = slotConfigProvider;
-            _slotConverter        = slotConverter;
-            _assigneeContractConverter = assigneeContractConverter;
             _currentUser          = currentUser;
             _businessTypeMapping  = businessTypeMapping.Value;
             _flowableOptions      = flowableOptions.Value;
@@ -88,6 +88,8 @@ namespace FlowableWrapper.Application.Services
             _distributedLockService = distributedLockService;
             _reliabilityStore = reliabilityStore;
             _dm8Options = dm8Options.Value;
+            _definitionCache = definitionCache;
+            _jwtOptions = jwtOptions?.Value ?? new JwtOptions();
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -124,7 +126,12 @@ namespace FlowableWrapper.Application.Services
                     "DM8_RELIABILITY_REQUIRED");
 
             if (string.IsNullOrWhiteSpace(request.RequestId))
-                throw new BusinessException("requestId 不能为空", "REQUEST_ID_REQUIRED");
+            {
+                if (_jwtOptions.AllowDelegatedOperator)
+                    request.RequestId = $"auto-{StableId(request.BusinessId)[..12]}-{Guid.NewGuid():N}";
+                else
+                    throw new BusinessException("requestId 不能为空", "REQUEST_ID_REQUIRED");
+            }
             request.RequestId = request.RequestId.Trim();
             if (request.RequestId.Length > 200)
                 throw new BusinessException("requestId 长度不能超过 200");
@@ -132,6 +139,15 @@ namespace FlowableWrapper.Application.Services
             var createdBy = _currentUser.UserId;
             if (string.IsNullOrWhiteSpace(createdBy))
                 throw new BusinessException("无法确定当前操作人，请先完成登录");
+            var createdByName = string.IsNullOrWhiteSpace(request.UserName)
+                ? _currentUser.UserName
+                : request.UserName.Trim();
+            if (string.IsNullOrWhiteSpace(createdByName) && _jwtOptions.AllowDelegatedOperator)
+                createdByName = createdBy;
+            if (string.IsNullOrWhiteSpace(createdByName) || createdByName.Length > 128)
+                throw new BusinessException(
+                    "无法确定发起人姓名，请传入 userName 或检查 JWT 姓名字段",
+                    "STARTER_NAME_REQUIRED");
 
             var lockKey = $"flow:start:{request.BusinessId}";
             var lockValue = Guid.NewGuid().ToString("N");
@@ -182,8 +198,14 @@ namespace FlowableWrapper.Application.Services
                         $"流程定义 [{processDefinitionKey}] 不存在",
                         "PROCESS_DEFINITION_NOT_FOUND");
 
-                var activeDefinition = await _reliabilityStore
-                    .GetDefinitionConfigAsync(
+                var activeDefinition = _definitionCache != null
+                    ? await _definitionCache.GetOrLoadDefinitionConfigAsync(
+                        processDefinitionKey,
+                        latestDefinition.Version,
+                        () => _reliabilityStore.GetDefinitionConfigAsync(
+                            processDefinitionKey,
+                            latestDefinition.Version))
+                    : await _reliabilityStore.GetDefinitionConfigAsync(
                         processDefinitionKey,
                         latestDefinition.Version);
                 if (activeDefinition == null
@@ -204,10 +226,9 @@ namespace FlowableWrapper.Application.Services
                         request.BusinessId,
                         request.BusinessType,
                         request.BusinessTitle,
-                        request.InitialSlotSelections,
+                        request.NodeAssignments,
                         request.BusinessVariables,
-                        request.Callback,
-                        request.AssigneeContract
+                        request.Callback
                     }));
                 var startAction = await _reliabilityStore
                     .PrepareTaskActionAsync(
@@ -222,6 +243,7 @@ namespace FlowableWrapper.Application.Services
                             TaskDefinitionKey = processDefinitionKey,
                             ActionType = "process_start",
                             OperatorId = createdBy,
+                            OperatorName = createdByName,
                             RequestJson = startRequestHash
                         });
                 if (!string.Equals(
@@ -269,55 +291,56 @@ namespace FlowableWrapper.Application.Services
                     startDefinitionVersion = latestDefinition.Version;
                 }
 
-                // 3. InitialSlotSelections is the only start-time source for Flowable assignee variables.
-                var initConversionResult = await ConvertInitialSlotsAsync(
-                    request.InitialSlotSelections,
-                    processDefinitionKey,
-                    startDefinitionVersion);
-
-                // 3b. AssigneeContract is only expanded into the recommended-assignee snapshot.
-                var contractSnapshot = new Dictionary<string, List<string>>(
-                    StringComparer.OrdinalIgnoreCase);
+                var nodeMap = await _slotConfigProvider.GetNodeSemanticMapAsync(processDefinitionKey, startDefinitionVersion);
+                WorkflowNextStepAppService.CheckBusinessVariables(request.BusinessVariables, nodeMap);
+                var contractSnapshot = new Dictionary<string, List<string>>(StringComparer.Ordinal);
                 var nodeDescriptionsSnapshot = new List<NodeDescriptionSnapshot>();
-                if (request.AssigneeContract?.Roles?.Any() == true
-                    || request.AssigneeContract?.NodeDescriptions?.Any() == true)
+                var assignedVariables = new Dictionary<string, object>(StringComparer.Ordinal);
+                foreach (var (nodeId, input) in request.NodeAssignments ?? new())
                 {
-                    try
+                    if (input == null || !nodeMap.TryGetValue(nodeId, out var node))
+                        throw new BusinessException($"未找到人员配置对应的节点 [{nodeId}]。", "ASSIGNMENT_NODE_UNKNOWN");
+                    var candidates = WorkflowNextStepAppService.ValidateUsers(nodeId, input.Candidates, Array.Empty<string>(), false, true, false);
+                    contractSnapshot[nodeId] = candidates;
+                    if (!string.IsNullOrWhiteSpace(input.Description))
+                        nodeDescriptionsSnapshot.Add(new() { RoleKey = nodeId, Description = input.Description.Trim() });
+                    if (input.DefaultUsers?.Count > 0)
                     {
-                        var semanticMap = await _slotConfigProvider
-                            .GetNodeSemanticMapAsync(
-                                processDefinitionKey,
-                                startDefinitionVersion);
-
-                        contractSnapshot = _assigneeContractConverter
-                            .ToRecommendedSnapshot(request.AssigneeContract, semanticMap);
-                        nodeDescriptionsSnapshot = _assigneeContractConverter
-                            .ToNodeDescriptionsSnapshot(
-                                request.AssigneeContract,
-                                semanticMap);
-
-                        _logger.LogInformation(
-                            "AssigneeContract expanded into recommended snapshot. BusinessId={BusinessId}, SlotKeys={Count}",
-                            request.BusinessId,
-                            contractSnapshot.Count);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex,
-                            "AssigneeContract recommended snapshot expansion failed; process start is rejected to prevent assignee loss. BusinessId={BusinessId}",
-                            request.BusinessId);
-                        throw new BusinessException(
-                            "推荐人快照生成失败，流程未启动，请修正人员契约或节点配置后重试",
-                            "RECOMMENDED_ASSIGNEE_SNAPSHOT_FAILED");
+                        var assignee = node.Assignment ?? throw new BusinessException($"节点 [{nodeId}] 未绑定可写入的人员变量。", "ASSIGNMENT_BINDING_REQUIRED");
+                        var users = WorkflowNextStepAppService.ValidateUsers(assignee.Label, input.DefaultUsers, candidates,
+                            node.RestrictToRecommended, assignee.Mode == "multiple", true);
+                        assignedVariables[assignee.VariableName] = assignee.Mode == "multiple" ? users : users[0];
                     }
                 }
 
-                await ValidateRestrictedInitialSelectionsAsync(
-                    request.InitialSlotSelections,
-                    processDefinitionKey,
-                    startDefinitionVersion,
-                    contractSnapshot);
-
+                XDocument model;
+                if (_definitionCache != null)
+                {
+                    var cachedBpmn = await _definitionCache.GetOrLoadBpmnAsync(
+                        latestDefinition.Id,
+                        () => _repositoryService.GetBpmnXmlByDefinitionIdAsync(latestDefinition.Id));
+                    model = cachedBpmn.Document;
+                }
+                else
+                {
+                    var modelXml = await _repositoryService.GetBpmnXmlByDefinitionIdAsync(latestDefinition.Id);
+                    model = WorkflowArtifactCompiler.Parse(modelXml);
+                }
+                if (WorkflowArtifactCompiler.ReadEmbeddedConfiguration(model) == null)
+                    throw new BusinessException("请先以节点策略重新发布此流程。", "WORKFLOW_REPUBLISH_REQUIRED");
+                var variablesAtStart = BuildStartVariables(request, processDefinitionKey, assignedVariables, createdBy);
+                var startEvents = model.Root!.Element(WorkflowArtifactCompiler.Bpmn + "process")!
+                    .Elements(WorkflowArtifactCompiler.Bpmn + "startEvent").ToList();
+                if (startEvents.Count == 1)
+                {
+                    var entry = WorkflowNextStepResolver.Resolve(model, (string)startEvents[0].Attribute("id")!, variablesAtStart);
+                    if (!entry.Resolved)
+                        throw new BusinessException(entry.Message, "WORKFLOW_START_PATH_UNRESOLVED");
+                    foreach (var next in entry.NextNodes)
+                        if (nodeMap.TryGetValue(next.Id, out var node) && node.Assignment != null
+                            && !assignedVariables.ContainsKey(node.Assignment.VariableName))
+                            throw new BusinessException($"请在发起时给首个待办 [{next.Name}] 指定办理人。", "INITIAL_ASSIGNEE_REQUIRED");
+                }
                 var reservation = await _reliabilityStore.ReserveBusinessAsync(
                     new ReserveBusinessCommand
                     {
@@ -327,6 +350,7 @@ namespace FlowableWrapper.Application.Services
                         ProcessDefinitionKey = processDefinitionKey,
                         BusinessTitle = request.BusinessTitle?.Trim(),
                         CreatedBy = createdBy,
+                        CreatedByName = createdByName,
                         RecommendedAssigneesSnapshot =
                             JsonSerializer.Serialize(contractSnapshot),
                         NodeDescriptionsSnapshot =
@@ -347,11 +371,7 @@ namespace FlowableWrapper.Application.Services
                 }
 
                 // 4. 构建启动变量
-                var variables = BuildStartVariables(
-                    request,
-                    processDefinitionKey,
-                    initConversionResult.Variables,
-                    createdBy);
+                var variables = variablesAtStart;
 
                 // 5. 调用 Flowable 启动流程
                 FlowableProcessInstance processInstance;
@@ -457,6 +477,7 @@ namespace FlowableWrapper.Application.Services
                     request,
                     processDefinitionKey,
                     createdBy,
+                    reservation.Instance.CreatedByName ?? createdByName,
                     reservation.Instance.ApprovalRound,
                     contractSnapshot,
                     nodeDescriptionsSnapshot,
@@ -467,6 +488,17 @@ namespace FlowableWrapper.Application.Services
                 try
                 {
                     await _esService.IndexProcessMetadataAsync(esDocument);
+                    _logger.LogInformation(
+                        "ES 元数据写入成功: ProcessInstanceId={ProcessInstanceId}",
+                        processInstance.Id);
+                }
+                catch (Exception ex) when (_dm8Options.Enabled)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "[ES_WRITE_DEGRADED] Process started in Flowable and bound in DM8; ES metadata projection skipped. ProcessInstanceId={ProcessInstanceId}, BusinessId={BusinessId}",
+                        processInstance.Id,
+                        request.BusinessId);
                 }
                 catch (Exception ex)
                 {
@@ -494,17 +526,11 @@ namespace FlowableWrapper.Application.Services
                             processInstance.Id,
                             request.BusinessId);
 
-                        if (!_dm8Options.Enabled)
-                        {
-                            throw new BusinessException(
-                                $"Process started (ProcessInstanceId={processInstance.Id}), but metadata write failed. Please repair ES metadata.",
-                                "PROCESS_METADATA_INDEX_ORPHAN");
-                        }
+                        throw new BusinessException(
+                            $"Process started (ProcessInstanceId={processInstance.Id}), but metadata write failed. Please repair ES metadata.",
+                            "PROCESS_METADATA_INDEX_ORPHAN");
                     }
                 }
-                _logger.LogInformation(
-                    "ES 元数据写入成功: ProcessInstanceId={ProcessInstanceId}",
-                    processInstance.Id);
 
                 // The instance and DM8 binding are the durable start result.
                 // First-task data is optional response enrichment. Querying it here added
@@ -625,6 +651,7 @@ namespace FlowableWrapper.Application.Services
                         ProcessInstanceId = processInstanceId,
                         ActionType = "terminate",
                         OperatorId = _currentUser.UserId ?? "system",
+                        OperatorName = _currentUser.UserName,
                         RequestJson = JsonSerializer.Serialize(request)
                     });
                 if (action.ResultState == "applied")
@@ -681,163 +708,6 @@ namespace FlowableWrapper.Application.Services
         // 私有辅助方法
         // ═══════════════════════════════════════════════════════════
 
-        /// <summary>
-        /// 获取指定流程定义下所有节点的 Slot 定义合并列表
-        /// 用于首节点 Slot 转换——调用方传的 slotKey 只要在整个流程定义中存在即可匹配
-        ///
-        /// 设计说明：
-        ///   启动时不要求调用方传 initialNodeKey，
-        ///   而是把 InitialSlotSelections 的 slotKey 与全流程所有 Slot 做匹配，
-        ///   找到对应的 variableName 后转换为变量。
-        ///   这样调用方无需感知首节点的 taskDefinitionKey。
-        /// </summary>
-        private async Task<List<SlotDefinition>> GetAllSlotDefsForProcessAsync(
-            string processDefinitionKey)
-        {
-            var semanticMap = await _slotConfigProvider
-                .GetNodeSemanticMapAsync(processDefinitionKey);
-
-            if (semanticMap == null || !semanticMap.Any())
-            {
-                _logger.LogWarning(
-                    "未找到流程定义的节点语义配置: {ProcessDefinitionKey}，" +
-                    "InitialSlotSelections 将无法转换为 Flowable 变量",
-                    processDefinitionKey);
-                return new List<SlotDefinition>();
-            }
-
-            // 合并所有节点的 Slot 定义，去重（以 slotKey 为唯一键）
-            var allSlots = semanticMap.Values
-                .Where(n => n.Slots != null)
-                .SelectMany(n => n.Slots)
-                .GroupBy(s => s.SlotKey, StringComparer.OrdinalIgnoreCase)
-                .Select(g => g.First())
-                .ToList();
-
-            return allSlots;
-        }
-
-        private async Task<SlotConversionResult> ConvertInitialSlotsAsync(
-            List<SlotSelection> selections,
-            string processDefinitionKey,
-            int? processDefinitionVersion = null)
-        {
-            if (selections == null || !selections.Any())
-                return new SlotConversionResult();
-
-            // 从全局 Slot 中找 slotKey → variableName 的映射
-            var semanticMap = await _slotConfigProvider
-                .GetNodeSemanticMapAsync(
-                    processDefinitionKey,
-                    processDefinitionVersion);
-
-            // 构建全局 slotKey → SlotDefinition 查找表
-            var slotLookup = semanticMap.Values
-                .Where(n => n.Slots != null)
-                .SelectMany(n => n.Slots)
-                .GroupBy(s => s.SlotKey, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-            var result = new SlotConversionResult();
-
-            foreach (var selection in selections)
-            {
-                if (!slotLookup.TryGetValue(selection.SlotKey, out var def))
-                {
-                    throw new BusinessException(
-                        $"initialSlotSelections 中的 slotKey [{selection.SlotKey}] 未在流程定义中注册",
-                        "SLOT_UNKNOWN");
-                }
-
-                if (selection.Users == null || !selection.Users.Any())
-                {
-                    throw new BusinessException(
-                        $"slotKey [{selection.SlotKey}] 未传入用户",
-                        "SLOT_REQUIRED");
-                }
-
-                if (string.IsNullOrWhiteSpace(def.RoleKey))
-                    throw new BusinessException(
-                        $"Slot [{def.Label}]（{def.SlotKey}）roleKey 不能为空",
-                        "SLOT_ROLE_KEY_REQUIRED");
-
-                if (string.IsNullOrWhiteSpace(def.VariableName))
-                    throw new BusinessException(
-                        $"Slot [{def.Label}]（{def.SlotKey}）variableName 不能为空",
-                        "SLOT_VARIABLE_NAME_REQUIRED");
-
-                // 转换变量
-                if (def.Mode == "single")
-                    result.Variables[def.VariableName] = selection.Users[0];
-                else
-                    result.Variables[def.VariableName] = selection.Users;
-
-                result.Snapshots.Add(new SlotSelectionSnapshot
-                {
-                    SlotKey = def.SlotKey,
-                    Label = def.Label,
-                    Users = selection.Users
-                });
-            }
-
-            return result;
-        }
-
-        private async Task ValidateRestrictedInitialSelectionsAsync(
-            List<SlotSelection> selections,
-            string processDefinitionKey,
-            int? processDefinitionVersion,
-            Dictionary<string, List<string>> recommendedSnapshot)
-        {
-            if (selections == null || selections.Count == 0
-                || recommendedSnapshot == null || recommendedSnapshot.Count == 0)
-                return;
-
-            var semanticMap = await _slotConfigProvider.GetNodeSemanticMapAsync(
-                processDefinitionKey,
-                processDefinitionVersion);
-            var slotByKey = semanticMap.Values
-                .Where(node => node.Slots != null)
-                .SelectMany(node => node.Slots)
-                .GroupBy(slot => slot.SlotKey, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(
-                    group => group.Key,
-                    group => group.First(),
-                    StringComparer.OrdinalIgnoreCase);
-
-            foreach (var selection in selections)
-            {
-                if (!slotByKey.TryGetValue(selection.SlotKey, out var slot)
-                    || !slot.RestrictToRecommended
-                    || string.IsNullOrWhiteSpace(slot.RoleKey)
-                    || !recommendedSnapshot.TryGetValue(slot.RoleKey, out var recommended)
-                    || recommended == null
-                    || recommended.Count == 0)
-                    continue;
-
-                var outOfRange = (selection.Users ?? new List<string>())
-                    .Where(user => !recommended.Contains(user, StringComparer.OrdinalIgnoreCase))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-
-                if (outOfRange.Count > 0)
-                {
-                    throw new BusinessException(
-                        $"slotKey [{selection.SlotKey}] 包含推荐范围外人员: {string.Join(",", outOfRange)}",
-                        "ASSIGNEE_OUT_OF_RECOMMENDED_RANGE");
-                }
-            }
-        }
-
-        /// <summary>
-        /// 构建 Flowable 启动变量
-        ///
-        /// 变量优先级（高→低）：
-        ///   框架内置变量 > InitialSlotSelections 转换变量 > 业务变量
-        ///
-        /// AssigneeContract 不生成任何 Flowable 变量；
-        /// 它只写入 RecommendedAssigneesSnapshot 供前端初始化选人区。
-        /// </summary>
         private Dictionary<string, object> BuildStartVariables(
             StartProcessRequest request,
             string processDefinitionKey,
@@ -882,6 +752,7 @@ namespace FlowableWrapper.Application.Services
             StartProcessRequest request,
             string processDefinitionKey,
             string createdBy,
+            string createdByName,
             int approvalRound,
             Dictionary<string, List<string>> contractSnapshot,
             List<NodeDescriptionSnapshot> nodeDescriptionsSnapshot,
@@ -914,6 +785,7 @@ namespace FlowableWrapper.Application.Services
                 BusinessTitle        = request.BusinessTitle?.Trim(),
                 Status               = "running",
                 CreatedBy            = createdBy,
+                CreatedByName        = createdByName,
                 CreatedTime          = DateTime.UtcNow,
                 Callback             = callbackMetadata,
                 // NodeSemanticMap 不在启动时写入

@@ -35,7 +35,7 @@ public class ProcessOperationsTests
             Assert.Equal(4, args![1]);
             return Task.FromResult(new Dictionary<string, NodeSemanticInfo> { ["review"] = new() { CanReassign = true } });
         });
-        var service = new ProcessOperationsAppService(es, null!, runtime, tasks, slots, Options.Create(new Dm8Options()), NullLogger<ProcessOperationsAppService>.Instance);
+        var service = new ProcessOperationsAppService(es, null!, runtime, tasks, slots, Options.Create(new Dm8Options()), NullLogger<ProcessOperationsAppService>.Instance, WorkflowDisplayNameTests.DisplayNames());
         var result = await service.GetAsync("business", "selected");
         Assert.Equal(allowed, result.AvailableActions.Contains("terminate"));
         Assert.Equal(latest, result.IsLatestRound);
@@ -75,7 +75,7 @@ public class ProcessOperationsTests
             calls.Add("delete");
             return Task.CompletedTask;
         });
-        var service = new ProcessLifecycleAppService(runtime, null!, null!, es, null!, null!, null!, null!,
+        var service = new ProcessLifecycleAppService(runtime, null!, null!, es, null!, null!,
             Options.Create(new BusinessTypeProcessMapping()), Options.Create(new FlowableOptions()),
             NullLogger<ProcessLifecycleAppService>.Instance, null!, null!, Options.Create(new Dm8Options()));
         var request = new TerminateProcessRequest { BusinessId = "business", ProcessInstanceId = "selected", Reason = "运维收回测试原因" };
@@ -95,7 +95,7 @@ public class ProcessOperationsTests
     [Fact]
     public async Task AnotherBusinessesInstanceIsRejectedBeforeEngineLookup()
     {
-        var service = new ProcessOperationsAppService(Es(true), null!, null!, null!, null!, Options.Create(new Dm8Options()), NullLogger<ProcessOperationsAppService>.Instance);
+        var service = new ProcessOperationsAppService(Es(true), null!, null!, null!, null!, Options.Create(new Dm8Options()), NullLogger<ProcessOperationsAppService>.Instance, WorkflowDisplayNameTests.DisplayNames());
         var error = await Assert.ThrowsAsync<BusinessException>(() => service.GetAsync("wrong", "selected"));
         Assert.Equal("PROCESS_INSTANCE_NOT_FOUND", error.Code);
     }
@@ -112,7 +112,7 @@ public class ProcessOperationsTests
         var runtime = Proxy<IFlowableRuntimeService>((method, args) => Task.FromResult(new FlowableProcessInstance { Id = "selected" }));
         var tasks = Proxy<IFlowableTaskService>((method, args) => Task.FromResult(new FlowableTaskPage { Total = 0 }));
         var slots = Proxy<IProcessSlotConfigProvider>((method, args) => throw new InvalidOperationException("configuration unavailable"));
-        var service = new ProcessOperationsAppService(Es(true), null!, runtime, tasks, slots, Options.Create(new Dm8Options()), NullLogger<ProcessOperationsAppService>.Instance);
+        var service = new ProcessOperationsAppService(Es(true), null!, runtime, tasks, slots, Options.Create(new Dm8Options()), NullLogger<ProcessOperationsAppService>.Instance, WorkflowDisplayNameTests.DisplayNames());
         var result = await service.GetAsync("business", "selected");
         Assert.Contains("terminate", result.AvailableActions);
         Assert.NotEmpty(result.TaskConfigurationWarning!);

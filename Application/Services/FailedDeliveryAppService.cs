@@ -77,7 +77,16 @@ public sealed class FailedDeliveryAppService
         WorkflowBusinessInstance? business,
         bool includeFullError)
     {
-        var target = ReadTarget(callbackEvent.Payload);
+        var envelope = ReadEnvelope(callbackEvent.Payload);
+        var target = envelope?.Url;
+        var payloadJson = !string.IsNullOrWhiteSpace(envelope?.Body)
+            ? envelope.Body
+            : string.IsNullOrWhiteSpace(callbackEvent.Payload)
+                ? null
+                : callbackEvent.Payload;
+        var requestHeaders = envelope?.Headers is { Count: > 0 } headers
+            ? new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
+            : null;
         return new FailedDeliveryDto
         {
             DeliveryId = callbackEvent.EventId,
@@ -90,6 +99,8 @@ public sealed class FailedDeliveryAppService
             ActivityId = callbackEvent.CallbackActivityId,
             Target = target,
             TargetSystem = ReadTargetSystem(target),
+            PayloadJson = payloadJson,
+            RequestHeaders = requestHeaders,
             Status = callbackEvent.Status,
             AttemptCount = callbackEvent.AttemptCount,
             NextAttemptAt = callbackEvent.NextAttemptAt,
@@ -110,13 +121,16 @@ public sealed class FailedDeliveryAppService
         };
     }
 
-    private static string? ReadTarget(string payload)
+    private static CallbackDispatchEnvelope? ReadEnvelope(string payload)
     {
+        if (string.IsNullOrWhiteSpace(payload))
+            return null;
+
         try
         {
             return JsonSerializer.Deserialize<CallbackDispatchEnvelope>(
                 payload,
-                JsonOptions)?.Url;
+                JsonOptions);
         }
         catch (JsonException)
         {

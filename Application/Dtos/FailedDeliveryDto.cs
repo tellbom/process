@@ -24,6 +24,8 @@ public sealed class FailedDeliveryDto
     public string ActivityId { get; set; } = string.Empty;
     public string? Target { get; set; }
     public string? TargetSystem { get; set; }
+    public string? PayloadJson { get; set; }
+    public Dictionary<string, string>? RequestHeaders { get; set; }
     public string Status { get; set; } = string.Empty;
     public int AttemptCount { get; set; }
     public DateTime? NextAttemptAt { get; set; }

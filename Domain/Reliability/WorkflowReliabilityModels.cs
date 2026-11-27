@@ -9,6 +9,7 @@ public sealed class WorkflowBusinessInstance
     public string BusinessType { get; init; } = string.Empty;
     public string? BusinessTitle { get; init; }
     public string? CreatedBy { get; init; }
+    public string? CreatedByName { get; init; }
     public string? ProcessInstanceId { get; init; }
     public string ProcessDefinitionKey { get; init; } = string.Empty;
     public int? ProcessDefinitionVersion { get; init; }
@@ -83,6 +84,7 @@ public sealed class ReserveBusinessCommand
     public string ProcessDefinitionKey { get; init; } = string.Empty;
     public string? BusinessTitle { get; init; }
     public string? CreatedBy { get; init; }
+    public string? CreatedByName { get; init; }
     public string? RecommendedAssigneesSnapshot { get; init; }
     public string? NodeDescriptionsSnapshot { get; init; }
     public string? CallbackConfigSnapshot { get; init; }
@@ -117,13 +119,16 @@ public sealed class WorkflowTaskAction
     public string ProcessInstanceId { get; init; } = string.Empty;
     public string? TaskId { get; init; }
     public string? TaskDefinitionKey { get; init; }
+    public string? NodeName { get; init; }
     public string ActionType { get; init; } = string.Empty;
     public string OperatorId { get; init; } = string.Empty;
+    public string? OperatorName { get; init; }
     public string? RequestJson { get; init; }
     public string ResultState { get; init; } = "prepared";
     public string? FlowableResult { get; init; }
     public string? LastError { get; init; }
     public long DataVersion { get; init; }
+    public DateTime UpdatedAt { get; init; }
 }
 
 public sealed class PrepareTaskActionCommand
@@ -134,8 +139,10 @@ public sealed class PrepareTaskActionCommand
     public string ProcessInstanceId { get; init; } = string.Empty;
     public string? TaskId { get; init; }
     public string? TaskDefinitionKey { get; init; }
+    public string? NodeName { get; init; }
     public string ActionType { get; init; } = string.Empty;
     public string OperatorId { get; init; } = string.Empty;
+    public string? OperatorName { get; init; }
     public string? RequestJson { get; init; }
 }
 
@@ -159,6 +166,11 @@ public interface IWorkflowReliabilityStore
     Task MarkBusinessFlowStateAsync(
         string businessId,
         string flowState,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> TryMarkProcessCompletedAsync(
+        string processInstanceId,
+        DateTime completedAt,
         CancellationToken cancellationToken = default);
 
     Task UpdateRecommendedAssigneesSnapshotAsync(
@@ -201,6 +213,14 @@ public interface IWorkflowReliabilityStore
 
     Task<WorkflowTaskAction> PrepareTaskActionAsync(
         PrepareTaskActionCommand command,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<WorkflowTaskAction>> GetProcessTaskActionsAsync(
+        string processInstanceId,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyDictionary<string, string>> GetKnownUserNamesAsync(
+        IReadOnlyCollection<string> userIds,
         CancellationToken cancellationToken = default);
 
     Task<WorkflowTaskAction?> GetTaskActionByIdempotencyKeyAsync(
@@ -250,6 +270,9 @@ public interface IWorkflowReliabilityStore
 
     Task<CallbackQueueSnapshot> GetCallbackQueueSnapshotAsync(
         CancellationToken cancellationToken = default);
+
+    Task PingAsync(CancellationToken cancellationToken = default)
+        => GetCallbackQueueSnapshotAsync(cancellationToken);
 
     Task MarkCallbackSucceededAsync(
         string eventId,

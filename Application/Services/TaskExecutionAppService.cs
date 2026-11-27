@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using FlowableWrapper.Application.Dtos;
+using process.Domain.DistributedLock;
 using FlowableWrapper.Application.Slots;
 using FlowableWrapper.Domain.Abstractions;
 using FlowableWrapper.Domain.ElasticSearch;
@@ -38,7 +39,6 @@ namespace FlowableWrapper.Application.Services
         private readonly IFlowableTaskService _taskService;
         private readonly IElasticSearchService _esService;
         private readonly IProcessSlotConfigProvider _slotConfigProvider;
-        private readonly SlotVariableConverter _slotConverter;
         private readonly ICurrentUser _currentUser;
         private readonly ILogger<TaskExecutionAppService> _logger;
         private readonly ProcessCallbackAppService _callbackService;
@@ -46,26 +46,33 @@ namespace FlowableWrapper.Application.Services
         private readonly IWorkflowReliabilityStore _reliabilityStore;
         private readonly Dm8Options _dm8Options;
         private readonly WorkflowNextStepAppService? _nextStep;
+        private readonly WorkflowDisplayNames? _displayNames;
+        private readonly IDistributedLockService? _executionLock;
+        private readonly WorkflowCompletionState? _completionState;
+        private readonly ProcessNotificationOptions _notificationOptions;
+        private readonly JwtOptions _jwtOptions;
 
         public TaskExecutionAppService(
             IFlowableRuntimeService runtimeService,
             IFlowableTaskService taskService,
             IElasticSearchService esService,
             IProcessSlotConfigProvider slotConfigProvider,
-            SlotVariableConverter slotConverter,
             ICurrentUser currentUser,
             ILogger<TaskExecutionAppService> logger,
             ProcessCallbackAppService callbackService,
             ProcessNotificationService notificationService,
             IWorkflowReliabilityStore reliabilityStore,
             IOptions<Dm8Options> dm8Options,
-            WorkflowNextStepAppService? nextStep = null)
+            WorkflowNextStepAppService? nextStep = null,
+            WorkflowDisplayNames? displayNames = null, IDistributedLockService? executionLock = null,
+            WorkflowCompletionState? completionState = null,
+            IOptions<ProcessNotificationOptions>? notificationOptions = null,
+            IOptions<JwtOptions>? jwtOptions = null)
         {
             _runtimeService  = runtimeService;
             _taskService     = taskService;
             _esService       = esService;
             _slotConfigProvider = slotConfigProvider;
-            _slotConverter   = slotConverter;
             _currentUser     = currentUser;
             _logger          = logger;
             _callbackService = callbackService;
@@ -73,13 +80,28 @@ namespace FlowableWrapper.Application.Services
             _reliabilityStore = reliabilityStore;
             _dm8Options = dm8Options.Value;
             _nextStep = nextStep;
+            _displayNames = displayNames;
+            _executionLock = executionLock;
+            _completionState = completionState;
+            _notificationOptions = notificationOptions?.Value ?? new ProcessNotificationOptions();
+            _jwtOptions = jwtOptions?.Value ?? new JwtOptions();
         }
 
         // ═══════════════════════════════════════════════════════════
         // CompleteTaskAsync
         // ═══════════════════════════════════════════════════════════
 
-        public async Task<CompleteTaskResponse> CompleteTaskAsync(CompleteTaskRequest request)
+        public Task<CompleteTaskResponse> CompleteTaskAsync(CompleteTaskRequest request)
+        {
+            var lockScope = request != null
+                && request.Action == ApprovalAction.Approve
+                && !string.IsNullOrWhiteSpace(request.TaskId)
+                ? $"task:{request.TaskId.Trim()}"
+                : request?.BusinessId;
+            return WithExecutionLockAsync(lockScope, () => CompleteTaskCoreAsync(request!));
+        }
+
+        private async Task<CompleteTaskResponse> CompleteTaskCoreAsync(CompleteTaskRequest request)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (string.IsNullOrWhiteSpace(request.BusinessId))
@@ -113,6 +135,10 @@ namespace FlowableWrapper.Application.Services
                 "定位到待办任务: TaskId={TaskId}, TaskDefinitionKey={Key}",
                 myTask.Id, myTask.TaskDefinitionKey);
 
+            var completion = request.Action == ApprovalAction.Approve
+                ? await BuildCompletionVariablesAsync(request, myTask, metadata, operatorId)
+                : default;
+
             // ── Step 3: Claim（候选人模式）────────────────────────
             if (string.IsNullOrWhiteSpace(myTask.Assignee))
             {
@@ -129,15 +155,17 @@ namespace FlowableWrapper.Application.Services
             var action = await PrepareActionAsync(
                 metadata, myTask, "complete", operatorId, request);
             if (action?.ResultState == "applied")
+            {
+                if (_completionState != null) await _completionState.SynchronizeAsync(metadata);
                 return new CompleteTaskResponse
                 {
                     Success = true,
                     Message = "该任务已完成"
                 };
+            }
 
             // ── Step 5: 组装变量 ──────────────────────────────────
-            var (variables, slotSnapshots) = await BuildCompletionVariablesAsync(
-                request, myTask, metadata, operatorId);
+            var (variables, slotSnapshots, completionNodes) = completion;
 
             // ── Step 6: 写审计记录（先于 CompleteAsync）──────────
             // 必须在 CompleteAsync 之前写入 ES：
@@ -149,11 +177,12 @@ namespace FlowableWrapper.Application.Services
             // 审计记录已写入但任务未完成，ES 中存在一条幽灵审计记录
             // 此代价可接受（审计记录多余 vs 回调上下文永远为空，前者更轻）
             await WriteAuditRecordSafeAsync(
-                metadata, myTask, request, operatorId, slotSnapshots);
+                metadata, myTask, request, operatorId, slotSnapshots, action);
 
             // ── Step 7: CompleteAsync（触发 Flowable 推进）──────────
-            var activeTaskIdsBeforeComplete = await GetActiveTaskIdsSafeAsync(
-                metadata.ProcessInstanceId);
+            var activeTaskIdsBeforeComplete = _notificationOptions.Enabled
+                ? await GetActiveTaskIdsSafeAsync(metadata.ProcessInstanceId)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             try
             {
@@ -168,39 +197,44 @@ namespace FlowableWrapper.Application.Services
                 throw;
             }
 
+            if (_completionState != null) await _completionState.SynchronizeAsync(metadata);
+
             _logger.LogInformation(
                 "任务完成: TaskId={TaskId}, Action={Action}, 注入变量数={VarCount}",
                 myTask.Id, request.Action, variables.Count);
 
-            // ── Step 8a: 读取流程实例变量（含多实例上下文）──────────
-            // Flowable 多实例节点执行时自动写入 nrOfInstances / nrOfCompletedInstances /
-            // nrOfActiveInstances，需从实例变量中读取（不在 complete 时注入的 variables 中）
-            // 失败只记 Debug 日志，multiInstance 上下文降级为 enabled=false
-            Dictionary<string, object> processVariables = null;
-            try
+            // ── Step 8a: 仅在存在有效节点回调或流程级回调时读取实例变量 ──
+            if (HasApplicableCallback(metadata, completionNodes, myTask.TaskDefinitionKey))
             {
-                processVariables = await _runtimeService
-                    .GetProcessVariablesAsync(myTask.ProcessInstanceId);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex,
-                    "读取流程实例变量失败，multiInstance 上下文将为 enabled=false: TaskId={TaskId}",
+                Dictionary<string, object>? processVariables = null;
+                try
+                {
+                    processVariables = await _runtimeService
+                        .GetProcessVariablesAsync(myTask.ProcessInstanceId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex,
+                        "读取流程实例变量失败，multiInstance 上下文将为 enabled=false: TaskId={TaskId}",
+                        myTask.Id);
+                }
+
+                // ── Step 8b: 主动节点回调 ─────────────────────────────────
+                // 触发依据：slotConfig.callbackUrl 的三态配置（有效 URL / 显式禁用 / 未声明降级）
+                // 失败只记 Error 日志，不阻塞主流程返回
+                await _callbackService.SendNodeCompletedCallbackSafeAsync(
+                    metadata,
+                    myTask.TaskDefinitionKey,
+                    processVariables,
                     myTask.Id);
             }
 
-            // ── Step 8b: 主动节点回调 ─────────────────────────────────
-            // 触发依据：slotConfig.callbackUrl 的三态配置（有效 URL / 显式禁用 / 未声明降级）
-            // 失败只记 Error 日志，不阻塞主流程返回
-            await _callbackService.SendNodeCompletedCallbackSafeAsync(
-                metadata,
-                myTask.TaskDefinitionKey,
-                processVariables,
-                myTask.Id);
-
-            await _notificationService.SendNextStepNotificationSafeAsync(
-                metadata,
-                activeTaskIdsBeforeComplete);
+            if (_notificationOptions.Enabled)
+            {
+                await _notificationService.SendNextStepNotificationSafeAsync(
+                    metadata,
+                    activeTaskIdsBeforeComplete);
+            }
 
             return new CompleteTaskResponse { Success = true, Message = "审批通过" };
         }
@@ -320,6 +354,13 @@ namespace FlowableWrapper.Application.Services
                 metadataDict = new Dictionary<string, ProcessMetadataDocument>();
             }
 
+            var names = _displayNames == null ? null : await _displayNames.ResolveAsync(
+                taskPage.Items.SelectMany(task => new[] { task.Assignee, task.Owner })
+                    .Concat(metadataDict.Values.SelectMany(value => (value.RecommendedAssigneesSnapshot?.Values
+                        .SelectMany(users => users) ?? Enumerable.Empty<string>()).Append(value.CreatedBy)))
+                    .Concat(bindings.Values.SelectMany(value => DeserializeRecommendedSnapshot(
+                        value.RecommendedAssigneesSnapshot).Values.SelectMany(users => users).Append(value.CreatedBy))));
+
             var semanticMapCache = new Dictionary<string, Dictionary<string, NodeSemanticInfo>>(
                 StringComparer.OrdinalIgnoreCase);
             var businessTypes = request.BusinessType?
@@ -351,6 +392,7 @@ namespace FlowableWrapper.Application.Services
                         BusinessType = binding.BusinessType,
                         BusinessTitle = binding.BusinessTitle,
                         CreatedBy = binding.CreatedBy,
+                        CreatedByName = binding.CreatedByName,
                         CreatedTime = binding.CreatedAt,
                         Status = binding.FlowState,
                         NodeSemanticMap =
@@ -362,6 +404,7 @@ namespace FlowableWrapper.Application.Services
                         binding.ProcessDefinitionVersion;
                     meta.BusinessTitle = binding.BusinessTitle;
                     meta.CreatedBy = binding.CreatedBy;
+                    meta.CreatedByName = binding.CreatedByName;
                     meta.CreatedTime = binding.CreatedAt;
                     meta.RecommendedAssigneesSnapshot =
                         DeserializeRecommendedSnapshot(
@@ -410,28 +453,6 @@ namespace FlowableWrapper.Application.Services
                 var isOverdue = task.DueDate.HasValue
                     && task.DueDate.Value.ToUniversalTime() < DateTime.UtcNow;
 
-                var slotRecommendedUsers = new Dictionary<string, List<string>>();
-                var restrictMap = new Dictionary<string, bool>();
-                if (nodeInfo?.Slots != null)
-                {
-                    foreach (var slot in nodeInfo.Slots)
-                    {
-                        if (string.IsNullOrWhiteSpace(slot.RoleKey))
-                            throw new BusinessException(
-                                $"节点 [{task.TaskDefinitionKey}] Slot [{slot.SlotKey}] roleKey 不能为空",
-                                "SLOT_ROLE_KEY_REQUIRED");
-
-                        restrictMap[slot.SlotKey] = slot.RestrictToRecommended;
-
-                        if (meta.RecommendedAssigneesSnapshot?.TryGetValue(
-                                slot.RoleKey, out var slotRecommended) == true
-                            && slotRecommended?.Any() == true)
-                        {
-                            slotRecommendedUsers[slot.SlotKey] = slotRecommended;
-                        }
-                    }
-                }
-
                 result.Add(new PendingTaskDto
                 {
                     TaskId = task.Id,
@@ -445,14 +466,16 @@ namespace FlowableWrapper.Application.Services
                     BusinessTitle = meta.BusinessTitle,
                     BusinessDisplayName = businessDisplayName,
                     CreatedBy = meta.CreatedBy,
+                    CreatedByName = WorkflowDisplayNames.Get(meta.CreatedBy, names, meta),
                     ProcessCreatedTime = meta.CreatedTime,
                     ProcessStatus = meta.Status,
                     NodeSemantic = nodeInfo?.NodeSemantic,
-                    RoleKey = nodeInfo?.RoleKey,
                     NodeDescription = nodeDescription,
                     ActionDescription = actionDescription,
                     Assignee = task.Assignee,
+                    AssigneeName = WorkflowDisplayNames.Get(task.Assignee, names, meta),
                     Owner = task.Owner,
+                    OwnerName = WorkflowDisplayNames.Get(task.Owner, names, meta),
                     DueDate = task.DueDate,
                     IsOverdue = isOverdue,
                     PageCode = nodeInfo?.PageCode,
@@ -465,15 +488,14 @@ namespace FlowableWrapper.Application.Services
                         nodeInfo?.NodeSemantic),
                     CanReject = nodeInfo?.CanReject ?? false,
                     CanReassign = nodeInfo?.CanReassign ?? false,
+                    RestrictToRecommended = nodeInfo?.RestrictToRecommended == true,
+                    AssignmentCandidates = meta.RecommendedAssigneesSnapshot.TryGetValue(task.TaskDefinitionKey, out var allowedCandidates)
+                        ? allowedCandidates : new(),
                     RejectOptions = nodeInfo?.RejectOptions ?? new List<RejectOption>(),
-                    RequiredSlots = nodeInfo?.Slots ?? new List<SlotDefinition>(),
                     // 前端通过 pageCode → COMPONENT_REGISTRY 找到表单组件，
                     // 表单组件自己知道要选哪些人
-                    IsAfterConvergencePoint = nodeInfo?.IsConvergencePoint ?? false,
                     CreateTime = task.CreateTime,
                     Priority = task.Priority,
-                    SlotRecommendedUsers = slotRecommendedUsers,
-                    RestrictToRecommended = restrictMap
                 });
             }
 
@@ -535,7 +557,19 @@ namespace FlowableWrapper.Application.Services
                 $"{Uri.EscapeDataString(key)}={Uri.EscapeDataString(value)}");
         }
 
-        public async Task ReassignTaskAsync(ReassignTaskRequest request)
+        public Task ReassignTaskAsync(ReassignTaskRequest request)
+        {
+            var lockScope = request != null && !string.IsNullOrWhiteSpace(request.TaskId)
+                ? $"task:{request.TaskId.Trim()}"
+                : request?.BusinessId;
+            return WithExecutionLockAsync(lockScope, async () =>
+            {
+                await ReassignTaskCoreAsync(request!);
+                return true;
+            });
+        }
+
+        private async Task ReassignTaskCoreAsync(ReassignTaskRequest request)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (string.IsNullOrWhiteSpace(request.BusinessId))
@@ -548,26 +582,15 @@ namespace FlowableWrapper.Application.Services
                 && !string.Equals(request.ProcessInstanceId, metadata.ProcessInstanceId, StringComparison.Ordinal))
                 throw new BusinessException("流程轮次已变化，请刷新后重新操作", "PROCESS_INSTANCE_CHANGED");
 
-            List<FlowableTask> tasksToReassign;
-
-            if (!string.IsNullOrWhiteSpace(request.TaskId))
-            {
-                var task = await _taskService.GetTaskAsync(request.TaskId);
-                if (task == null)
-                    throw new BusinessException($"任务不存在: {request.TaskId}");
-                if (task.ProcessInstanceId != metadata.ProcessInstanceId)
-                    throw new BusinessException("指定任务不属于该流程");
-                tasksToReassign = new List<FlowableTask> { task };
-            }
-            else
-            {
-                tasksToReassign = await _taskService.QueryTasksAsync(new FlowableTaskQuery
-                {
-                    ProcessInstanceId = metadata.ProcessInstanceId
-                });
-                if (!tasksToReassign.Any())
-                    throw new BusinessException("该流程下当前没有待办任务");
-            }
+            if (string.IsNullOrWhiteSpace(request.TaskId))
+                throw new BusinessException("请指定要转派的当前待办。", "TASK_ID_REQUIRED");
+            var operatorId = ResolveOperatorId(request.OperatorId);
+            var activeTask = string.Equals(metadata.CreatedBy, operatorId, StringComparison.OrdinalIgnoreCase)
+                ? await _taskService.GetTaskAsync(request.TaskId)
+                : await ResolveTaskByIdAsync(request.TaskId, metadata.ProcessInstanceId, operatorId);
+            if (activeTask == null || activeTask.ProcessInstanceId != metadata.ProcessInstanceId)
+                throw new BusinessException("指定任务不属于当前流程轮次。", "TASK_INSTANCE_MISMATCH");
+            var tasksToReassign = new[] { activeTask };
 
             var semanticMap = await _slotConfigProvider
                 .GetNodeSemanticMapAsync(
@@ -589,13 +612,18 @@ namespace FlowableWrapper.Application.Services
                     "REASSIGN_NOT_ALLOWED");
             }
 
+            var policy = semanticMap[activeTask.TaskDefinitionKey];
+            var candidates = metadata.RecommendedAssigneesSnapshot.TryGetValue(activeTask.TaskDefinitionKey, out var allowed)
+                ? allowed : new List<string>();
+            request.NewAssignees = WorkflowNextStepAppService.ValidateUsers(activeTask.Name, request.NewAssignees,
+                candidates, policy.RestrictToRecommended, false, true);
             foreach (var task in tasksToReassign)
             {
                 var action = await PrepareActionAsync(
                     metadata,
                     task,
                     "reassign",
-                    ResolveOperatorId(request.OperatorId),
+                    operatorId,
                     request);
                 if (action?.ResultState == "applied")
                     continue;
@@ -603,21 +631,7 @@ namespace FlowableWrapper.Application.Services
                 {
                     await _taskService.ClearCandidateUsersAsync(task.Id);
 
-                    if (request.NewAssignees.Count == 1)
-                    {
-                        await _taskService.SetAssigneeAsync(task.Id, request.NewAssignees[0]);
-                        _logger.LogInformation(
-                            "任务转派（单人）: TaskId={TaskId}, NewAssignee={Assignee}",
-                            task.Id, request.NewAssignees[0]);
-                    }
-                    else
-                    {
-                        await _taskService.SetAssigneeAsync(task.Id, null);
-                        await _taskService.AddCandidateUsersAsync(task.Id, request.NewAssignees);
-                        _logger.LogInformation(
-                            "任务转派（多人候选）: TaskId={TaskId}, Count={Count}",
-                            task.Id, request.NewAssignees.Count);
-                    }
+                    await _taskService.SetAssigneeAsync(task.Id, request.NewAssignees[0]);
                     await MarkActionResultAsync(
                         action, "applied", "reassigned", null);
                 }
@@ -629,7 +643,7 @@ namespace FlowableWrapper.Application.Services
                 }
 
                 // 写转派审计记录（失败不影响主流程）
-                await WriteReassignAuditRecordSafeAsync(metadata, task, request);
+                await WriteReassignAuditRecordSafeAsync(metadata, task, request, operatorId, action);
             }
 
             _logger.LogInformation(
@@ -674,15 +688,8 @@ namespace FlowableWrapper.Application.Services
                     "REJECT_CODE_INVALID");
 
             // 补强2：根据 rejectCode 全局唯一查找目标节点
-            var targetNode = semanticMap.Values.FirstOrDefault(n =>
-                n.IsRejectTarget &&
-                string.Equals(n.RejectCode, request.RejectCode,
-                    StringComparison.OrdinalIgnoreCase));
-
-            if (targetNode == null)
-                throw new BusinessException(
-                    $"未找到 rejectCode [{request.RejectCode}] 对应的目标节点",
-                    "REJECT_TARGET_NOT_FOUND");
+            if (!semanticMap.TryGetValue(request.RejectCode!, out var targetNode))
+                throw new BusinessException("驳回目标节点不存在。", "REJECT_TARGET_NOT_FOUND");
 
             // Step 3: 查当前流程实例所有活动任务，整轮撤销后跳转目标节点
             //
@@ -756,7 +763,7 @@ namespace FlowableWrapper.Application.Services
 
             await WriteAuditRecordSafeAsync(
                 metadata, currentTask, request, operatorId,
-                new List<SlotSelectionSnapshot>(),
+                new List<SlotSelectionSnapshot>(), action,
                 targetNode.TaskDefinitionKey);
 
             // 驳回完成后主动通知业务系统
@@ -766,6 +773,8 @@ namespace FlowableWrapper.Application.Services
             {
                 Action       = "reject",
                 OperatorId   = operatorId,
+                OperatorName = AuditOperatorName(metadata, operatorId, action),
+                NodeName     = currentTask.Name,
                 Comment      = request.Comment,
                 RejectReason = request.RejectReason,
                 RejectCode   = request.RejectCode,
@@ -792,102 +801,59 @@ namespace FlowableWrapper.Application.Services
             };
         }
 
-        // ═══════════════════════════════════════════════════════════
-        // BuildCompletionVariablesAsync（仅通过路径使用）
-        // ═══════════════════════════════════════════════════════════
-
-        /// <summary>
-        /// 组装任务完成时的 Flowable 变量
-        ///
-        /// ── 关于 NextSlotSelections ──────────────────────────────────────
-        /// NextSlotSelections 是唯一最终生效的人员来源：
-        ///   - 全自动流程（AssigneeContract）：处理人已在启动时注入为 Flowable 变量，
-        ///     正常情况下无需传此字段（Flowable 自动从变量中绑定 assignee）
-        ///   - 半自动流程：前端读取 recommendedUsers 初始化选人区，用户确认后提交此字段
-        ///   - 旧流程：保持原有逐节点选人行为不变
-        ///
-        /// Phase 1 不加 [Obsolete]，不删除，不修改任何逻辑。
-        /// ──────────────────────────────────────────────────────────────────
-        /// </summary>
-        private async Task<(Dictionary<string, object> variables,
-            List<SlotSelectionSnapshot> snapshots)>
-            BuildCompletionVariablesAsync(
-                CompleteTaskRequest request,
-                FlowableTask currentTask,
-                ProcessMetadataDocument metadata,
-                string operatorId)
+        public async Task<WorkflowNextStepDto> PreviewNextStepAsync(string instanceId, WorkflowNextStepRequest request)
         {
-            // ── 1. 业务变量（最低优先级）────────────────────────
-            var variables = new Dictionary<string, object>(
-                request.BusinessVariables ?? new Dictionary<string, object>());
+            var metadata = await GetExecutionMetadataAsync(request.BusinessId);
+            if (instanceId != metadata.ProcessInstanceId)
+                throw new BusinessException("流程轮次已变化，请刷新。", "PROCESS_INSTANCE_CHANGED");
+            var task = await ResolveTaskByIdAsync(request.TaskId, instanceId, ResolveOperatorId(request.EmployeeId));
+            var (preview, _) = await _nextStep!.ResolveAsync(task, request.BusinessVariables, metadata.RecommendedAssigneesSnapshot);
+            return preview;
+        }
 
-            // ── 2. Slot → 变量转换 ──────────────────────────────
-            List<SlotSelectionSnapshot> snapshots = new();
-
-            if (request.NextSlotSelections?.Any() == true)
+        private async Task<(Dictionary<string, object> variables, List<SlotSelectionSnapshot> snapshots, IReadOnlyDictionary<string, NodeSemanticInfo> nodes)> BuildCompletionVariablesAsync(
+            CompleteTaskRequest request, FlowableTask currentTask, ProcessMetadataDocument metadata, string operatorId)
+        {
+            var (preview, nodes) = await _nextStep!.ResolveAsync(currentTask, request.BusinessVariables, metadata.RecommendedAssigneesSnapshot);
+            if (!preview.Resolved)
+                throw new BusinessException(preview.Message, "WORKFLOW_PATH_UNRESOLVED");
+            var selections = request.NextAssignees ?? new();
+            if ((preview.RequiresPresetAssignees && selections.Count > 0)
+                || selections.Keys.Any(id => !preview.Assignments.Any(target => target.NodeId == id)))
+                throw new BusinessException("只能为本次确定的下一节点选择人员。", "ASSIGNMENT_OUTSIDE_PATH");
+            var variables = new Dictionary<string, object>(request.BusinessVariables ?? new(), StringComparer.Ordinal);
+            var snapshots = new List<SlotSelectionSnapshot>();
+            foreach (var assignment in preview.Assignments)
             {
-                var slotDefs = await _slotConfigProvider.GetSlotsForNodeAsync(
-                    metadata.ProcessDefinitionKey,
-                    currentTask.TaskDefinitionKey,
-                    metadata.ProcessDefinitionVersion);
-
-                var selections = request.NextSlotSelections;
-                var conditionVariables = request.BusinessVariables;
-                if (_nextStep != null)
-                {
-                    var (preview, mergedVariables) = await _nextStep.ResolveAsync(currentTask, request.BusinessVariables, slotDefs);
-                    if (preview.Resolved)
-                    {
-                        var declared = slotDefs.Select(x => x.SlotKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                        var active = preview.Slots.Select(x => x.SlotKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                        // 已声明但不在本次路径上的选人不写入；未知 slotKey 仍交由转换器拒绝。
-                        selections = selections.Where(x => !declared.Contains(x.SlotKey) || active.Contains(x.SlotKey)).ToList();
-                        slotDefs = preview.Slots;
-                        conditionVariables = mergedVariables;
-                    }
-                }
-
-                var (hasOutOfRange, _, _) = EvaluateRecommendedRange(
-                    selections,
-                    slotDefs,
-                    metadata.RecommendedAssigneesSnapshot);
-                if (hasOutOfRange == true)
-                {
-                    throw new BusinessException(
-                        "所选办理人超出当前节点允许的推荐人范围",
-                        "ASSIGNEE_OUT_OF_RECOMMENDED_RANGE");
-                }
-
-                var conversionResult = _slotConverter.Convert(
-                    selections,
-                    slotDefs,
-                    conditionVariables);
-
-                foreach (var kv in conversionResult.Variables)
-                    variables[kv.Key] = kv.Value;
-
-                snapshots = conversionResult.Snapshots;
+                var chosen = selections.TryGetValue(assignment.NodeId, out var users) ? users : assignment.DefaultUsers;
+                var selected = WorkflowNextStepAppService.ValidateUsers(assignment.Label, chosen, assignment.Candidates,
+                    assignment.RestrictToRecommended, assignment.Mode == "multiple", true);
+                var binding = nodes[assignment.NodeId].Assignment!;
+                if (!preview.RequiresPresetAssignees)
+                    variables[binding.VariableName] = assignment.Mode == "multiple" ? selected : selected[0];
+                snapshots.Add(new() { SlotKey = assignment.NodeId, Label = assignment.Label, Users = selected });
             }
-
-            // ── 3. 框架内置变量（最高优先级）──────────────────
-            // 注意：驳回路径不会走到这里（已在 CompleteTaskAsync 提前分叉）
             variables["isApproved"] = true;
             variables["approvedBy"] = operatorId;
             variables["approvedTime"] = DateTime.UtcNow.ToString("O");
-
-            if (!string.IsNullOrWhiteSpace(request.Comment))
-                variables["approvalComment"] = request.Comment;
-
-            _logger.LogDebug(
-                "变量组装完成: TaskId={TaskId}, Keys=[{Keys}]",
-                currentTask.Id, string.Join(", ", variables.Keys));
-
-            return (variables, snapshots);
+            if (!string.IsNullOrWhiteSpace(request.Comment)) variables["approvalComment"] = request.Comment;
+            return (variables, snapshots, nodes);
         }
 
-        // ═══════════════════════════════════════════════════════════
-        // 私有辅助方法
-        // ═══════════════════════════════════════════════════════════
+        private static bool HasApplicableCallback(
+            ProcessMetadataDocument metadata,
+            IReadOnlyDictionary<string, NodeSemanticInfo>? nodes,
+            string taskDefinitionKey)
+        {
+            if (nodes != null && nodes.TryGetValue(taskDefinitionKey, out var nodeInfo))
+            {
+                if (!string.IsNullOrWhiteSpace(nodeInfo.CallbackUrl))
+                    return true;
+                if (nodeInfo.CallbackUrlSpecified)
+                    return false;
+            }
+            return !string.IsNullOrWhiteSpace(metadata?.Callback?.Url);
+        }
 
         private async Task<HashSet<string>> GetActiveTaskIdsSafeAsync(string processInstanceId)
         {
@@ -990,7 +956,9 @@ namespace FlowableWrapper.Application.Services
         private async Task WriteReassignAuditRecordSafeAsync(
             ProcessMetadataDocument metadata,
             FlowableTask task,
-            ReassignTaskRequest request)
+            ReassignTaskRequest request,
+            string operatorId,
+            WorkflowTaskAction? action)
         {
             try
             {
@@ -1008,20 +976,20 @@ namespace FlowableWrapper.Application.Services
                 }
                 catch { }
 
-                var operatorId = ResolveOperatorId(request.OperatorId);
-
                 var auditRecord = new ProcessAuditRecord
                 {
-                    Id                = Guid.NewGuid().ToString(),
+                    Id                = action?.ActionId ?? Guid.NewGuid().ToString(),
                     ProcessInstanceId = metadata.ProcessInstanceId,
                     BusinessId        = metadata.BusinessId,
                     BusinessType      = metadata.BusinessType,
                     TaskId            = task.Id,
                     TaskDefinitionKey = task.TaskDefinitionKey,
+                    NodeName          = task.Name,
                     NodeSemantic      = nodeSemantic,
                     PageCode          = pageCode,
                     Action            = "reassign",
                     OperatorId        = operatorId,
+                    OperatorName      = AuditOperatorName(metadata, operatorId, action),
                     Comment           = string.IsNullOrWhiteSpace(request.Reason)
                                         ? $"转派给 {string.Join(",", request.NewAssignees)}"
                                         : $"{request.Reason}（转派给 {string.Join(",", request.NewAssignees)}）",
@@ -1049,13 +1017,13 @@ namespace FlowableWrapper.Application.Services
             CompleteTaskRequest request,
             string operatorId,
             List<SlotSelectionSnapshot> slotSnapshots,
+            WorkflowTaskAction? action,
             string rejectTargetNodeKey = null)
         {
             try
             {
                 string nodeSemantic = null;
                 string pageCode = null;
-                List<SlotDefinition> currentSlotDefs = new List<SlotDefinition>();
 
                 try
                 {
@@ -1066,29 +1034,24 @@ namespace FlowableWrapper.Application.Services
                     semanticMap.TryGetValue(task.TaskDefinitionKey, out var nodeInfo);
                     nodeSemantic = nodeInfo?.NodeSemantic;
                     pageCode     = nodeInfo?.PageCode;
-                    currentSlotDefs = nodeInfo?.Slots ?? new List<SlotDefinition>();
                 }
                 catch { }
 
-                // ── 推荐范围越界审计（不拦截，只记录）────────────────
-                var (hasOutOfRange, recSnapshot, restrictSnapshot) = EvaluateRecommendedRange(
-                    request.NextSlotSelections,
-                    currentSlotDefs,
-                    metadata.RecommendedAssigneesSnapshot);
-
                 var auditRecord = new ProcessAuditRecord
                 {
-                    Id = Guid.NewGuid().ToString(),
+                    Id = action?.ActionId ?? Guid.NewGuid().ToString(),
                     ProcessInstanceId = metadata.ProcessInstanceId,
                     BusinessId = metadata.BusinessId,
                     BusinessType = metadata.BusinessType,
                     TaskId = task.Id,
                     TaskDefinitionKey = task.TaskDefinitionKey,
+                    NodeName = task.Name,
                     NodeSemantic = nodeSemantic,
                     PageCode = pageCode,
                     Action = request.Action == ApprovalAction.Approve
                                         ? "approve" : "reject",
                     OperatorId = operatorId,
+                    OperatorName = AuditOperatorName(metadata, operatorId, action),
                     Comment = request.Comment,
                     RejectReason = request.RejectReason,
                     RejectCode = request.RejectCode,
@@ -1100,10 +1063,6 @@ namespace FlowableWrapper.Application.Services
                         Label = s.Label,
                         Users = s.Users
                     }).ToList(),
-                    // ── 推荐范围审计字段 ─────────────────────────────
-                    HasOutOfRecommendedRange      = hasOutOfRange,
-                    RecommendedUsersSnapshot      = recSnapshot,
-                    RestrictToRecommendedSnapshot = restrictSnapshot
                 };
 
                 await _esService.IndexAuditRecordAsync(auditRecord);
@@ -1131,85 +1090,6 @@ namespace FlowableWrapper.Application.Services
         /// 流程中心不拦截越界提交，只记录审计标记
         /// 日志关键字 [RECOMMEND_RANGE_EXCEEDED] 用于运维告警
         /// </summary>
-        private (bool? hasOutOfRange,
-                 Dictionary<string, List<string>> recommendedSnapshot,
-                 Dictionary<string, bool> restrictSnapshot)
-            EvaluateRecommendedRange(
-                List<SlotSelection> nextSlotSelections,
-                List<SlotDefinition> slotDefs,
-                Dictionary<string, List<string>> recommendedSnapshot)
-        {
-            if (recommendedSnapshot == null || !recommendedSnapshot.Any())
-                return (null, new Dictionary<string, List<string>>(), new Dictionary<string, bool>());
-
-            if (slotDefs == null || !slotDefs.Any())
-                return (null, new Dictionary<string, List<string>>(), new Dictionary<string, bool>());
-
-            var restrictSnapshot = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var slotRecommendedSnapshot = new Dictionary<string, List<string>>(
-                StringComparer.OrdinalIgnoreCase);
-
-            foreach (var slot in slotDefs)
-            {
-                if (string.IsNullOrWhiteSpace(slot.RoleKey))
-                    throw new BusinessException(
-                        $"Slot [{slot.Label}]（{slot.SlotKey}）roleKey 不能为空",
-                        "SLOT_ROLE_KEY_REQUIRED");
-
-                restrictSnapshot[slot.SlotKey] = slot.RestrictToRecommended;
-
-                if (recommendedSnapshot.TryGetValue(slot.RoleKey, out var recommended)
-                    && recommended?.Any() == true)
-                {
-                    slotRecommendedSnapshot[slot.SlotKey] = recommended;
-                }
-            }
-
-            if (!slotRecommendedSnapshot.Any())
-                return (null, slotRecommendedSnapshot, restrictSnapshot);
-
-            // 只检查 RestrictToRecommended = true 的 slot
-            var restrictedSlots = slotDefs
-                .Where(d => d.RestrictToRecommended
-                            && slotRecommendedSnapshot.ContainsKey(d.SlotKey))
-                .ToList();
-
-            // 无受限 slot → 不适用（null）
-            if (!restrictedSlots.Any())
-                return (null, slotRecommendedSnapshot, restrictSnapshot);
-
-            // NextSlotSelections 按 slotKey 建立查找字典
-            var selectionDict = (nextSlotSelections ?? new List<SlotSelection>())
-                .GroupBy(s => s.SlotKey, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-            bool hasOutOfRange = false;
-
-            foreach (var slot in restrictedSlots)
-            {
-                if (!selectionDict.TryGetValue(slot.SlotKey, out var selection)) continue;
-                if (selection.Users == null || !selection.Users.Any()) continue;
-                if (!slotRecommendedSnapshot.TryGetValue(slot.SlotKey, out var recommended)) continue;
-
-                var outOfRangeUsers = selection.Users
-                    .Where(u => !recommended.Contains(u, StringComparer.OrdinalIgnoreCase))
-                    .ToList();
-
-                if (outOfRangeUsers.Any())
-                {
-                    hasOutOfRange = true;
-                    _logger.LogWarning(
-                        "[RECOMMEND_RANGE_EXCEEDED] SlotKey={SlotKey} 提交了推荐范围外人员。" +
-                        "OutOfRange=[{OutOfRange}], Recommended=[{Recommended}]",
-                        slot.SlotKey,
-                        string.Join(",", outOfRangeUsers),
-                        string.Join(",", recommended));
-                }
-            }
-
-            return (hasOutOfRange, slotRecommendedSnapshot, restrictSnapshot);
-        }
-
         private async Task<ProcessMetadataDocument> GetExecutionMetadataAsync(
             string businessId)
         {
@@ -1229,28 +1109,23 @@ namespace FlowableWrapper.Application.Services
                     $"DM8 中未找到可执行的流程绑定: {businessId}",
                     "PROCESS_BINDING_NOT_EXECUTABLE");
 
-            ProcessMetadataDocument? projection = null;
-            try
-            {
-                projection = await _esService.GetProcessMetadataByBusinessIdAsync(
-                    businessId);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "ES projection unavailable; action continues from DM8 binding. BusinessId={BusinessId}",
-                    businessId);
-            }
-
-            projection ??= new ProcessMetadataDocument
+            var projection = new ProcessMetadataDocument
             {
                 Id = binding.ProcessInstanceId,
                 BusinessId = binding.BusinessId,
+                RequestId = binding.RequestId,
+                ApprovalRound = binding.ApprovalRound,
                 BusinessType = binding.BusinessType,
                 BusinessTitle = binding.BusinessTitle,
                 CreatedBy = binding.CreatedBy,
+                CreatedByName = binding.CreatedByName,
                 CreatedTime = binding.CreatedAt,
+                CompletedTime = binding.CompletedAt,
+                ProcessInstanceId = binding.ProcessInstanceId,
+                ProcessDefinitionKey = binding.ProcessDefinitionKey,
+                ProcessDefinitionVersion = binding.ProcessDefinitionVersion,
+                Status = binding.FlowState,
+                Callback = DeserializeCallbackConfigSnapshot(binding.CallbackConfigSnapshot),
                 RecommendedAssigneesSnapshot =
                     DeserializeRecommendedSnapshot(
                         binding.RecommendedAssigneesSnapshot),
@@ -1260,12 +1135,17 @@ namespace FlowableWrapper.Application.Services
                 NodeSemanticMap =
                     new Dictionary<string, NodeSemanticInfo>()
             };
-            projection.ProcessInstanceId = binding.ProcessInstanceId;
-            projection.ProcessDefinitionKey = binding.ProcessDefinitionKey;
-            projection.ProcessDefinitionVersion =
-                binding.ProcessDefinitionVersion;
-            projection.Status = binding.FlowState;
             return projection;
+        }
+
+        private static CallbackMetadata? DeserializeCallbackConfigSnapshot(string? snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(snapshot))
+                return null;
+            var parsed = JsonSerializer.Deserialize<CallbackMetadata>(
+                snapshot,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            return string.IsNullOrWhiteSpace(parsed?.Url) ? null : parsed;
         }
 
         private static Dictionary<string, List<string>>
@@ -1313,8 +1193,10 @@ namespace FlowableWrapper.Application.Services
                     ProcessInstanceId = metadata.ProcessInstanceId,
                     TaskId = task.Id,
                     TaskDefinitionKey = task.TaskDefinitionKey,
+                    NodeName = task.Name,
                     ActionType = actionType,
                     OperatorId = operatorId,
+                    OperatorName = AuditOperatorName(metadata, operatorId),
                     RequestJson = JsonSerializer.Serialize(request)
                 });
         }
@@ -1339,15 +1221,56 @@ namespace FlowableWrapper.Application.Services
                     SHA256.HashData(Encoding.UTF8.GetBytes(value)))
                 .ToLowerInvariant();
 
-        private string ResolveOperatorId(string requestEmployeeId)
+        private string? AuditOperatorName(
+            ProcessMetadataDocument metadata, string operatorId, WorkflowTaskAction? action = null)
         {
-            var operatorId = !string.IsNullOrWhiteSpace(requestEmployeeId)
-                ? requestEmployeeId
-                : _currentUser.UserId;
+            var actionName = string.Equals(operatorId, action?.OperatorId, StringComparison.OrdinalIgnoreCase)
+                ? action?.OperatorName
+                : null;
+            var authenticatedName = string.Equals(operatorId, _currentUser?.UserId, StringComparison.OrdinalIgnoreCase)
+                ? _currentUser?.UserName
+                : null;
+            return WorkflowAuditHistory.FirstValue(
+                actionName, authenticatedName, WorkflowDisplayNames.Get(operatorId, null, metadata));
+        }
 
+        private async Task<T> WithExecutionLockAsync<T>(string? lockScope, Func<Task<T>> execute)
+        {
+            if (_executionLock == null || string.IsNullOrWhiteSpace(lockScope)) return await execute();
+            var key = "workflow-execute:" + StableId(lockScope.ToUpperInvariant());
+            var token = Guid.NewGuid().ToString("N");
+            bool acquired;
+            try
+            {
+                acquired = await _executionLock.TryAcquireAsync(key, token, TimeSpan.FromMinutes(2));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Redis 流程办理锁不可用，降级为 DM8 幂等与引擎乐观锁继续执行。Scope={Scope}", lockScope);
+                return await execute();
+            }
+
+            if (!acquired)
+                throw new BusinessException("当前流程正在执行另一项操作，请刷新后重试。", "WORKFLOW_ACTION_BUSY");
+            try { return await execute(); }
+            finally
+            {
+                try { await _executionLock.ReleaseAsync(key, token); }
+                catch (Exception ex) { _logger.LogWarning(ex, "释放流程办理锁失败，锁将自动到期。"); }
+            }
+        }
+
+        private string ResolveOperatorId(string? requestEmployeeId)
+        {
+            if (_jwtOptions.AllowDelegatedOperator && !string.IsNullOrWhiteSpace(requestEmployeeId))
+                return requestEmployeeId.Trim();
+
+            var operatorId = _currentUser.UserId;
             if (string.IsNullOrWhiteSpace(operatorId))
-                throw new BusinessException(
-                    "无法确定操作人，请先完成认证");
+                throw new BusinessException("无法确定操作人，请先完成认证");
+            if (!string.IsNullOrWhiteSpace(requestEmployeeId)
+                && !string.Equals(requestEmployeeId, operatorId, StringComparison.OrdinalIgnoreCase))
+                throw new BusinessException("操作人须与当前登录用户一致。", "OPERATOR_MISMATCH");
 
             return operatorId;
         }

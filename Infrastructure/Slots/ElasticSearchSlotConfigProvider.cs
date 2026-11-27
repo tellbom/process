@@ -25,25 +25,6 @@ namespace FlowableWrapper.Infrastructure.Slots
             _logger = logger;
         }
 
-        public async Task<List<SlotDefinition>> GetSlotsForNodeAsync(
-            string processDefinitionKey,
-            string taskDefinitionKey,
-            int? processDefinitionVersion = null)
-        {
-            var map = await _esService.GetNodeSemanticMapAsync(processDefinitionKey);
-
-            if (map == null || !map.TryGetValue(taskDefinitionKey, out var nodeInfo))
-            {
-                _logger.LogWarning(
-                    "未找到节点语义配置: ProcessDefinitionKey={ProcessDefinitionKey}, " +
-                    "TaskDefinitionKey={TaskDefinitionKey}",
-                    processDefinitionKey, taskDefinitionKey);
-                return new List<SlotDefinition>();
-            }
-
-            return nodeInfo.Slots ?? new List<SlotDefinition>();
-        }
-
         public async Task<Dictionary<string, NodeSemanticInfo>> GetNodeSemanticMapAsync(
             string processDefinitionKey,
             int? processDefinitionVersion = null)
