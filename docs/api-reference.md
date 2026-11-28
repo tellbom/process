@@ -25,8 +25,19 @@
   ```
 - **全局异常响应**：错误时按状态码返回 `{ "code": "...", "message": "..." }` 或 `{ "success": false, "message": "..." }`。
 
-### 1.2 内网身份认证、免鉴权查询与姓名解析
-流程中心使用 `TrustedJwtAuthenticationHandler` 配合接口分级鉴权：
+### 1.2 认证模式（OIDC / TrustedJwt）、免鉴权查询与姓名解析
+流程中心在 `Program.cs` 中保留了**两种 JWT 解析模式**（通过 `Jwt:Mode` 配置切换），并配合接口分级鉴权：
+
+| 模式 | `Jwt:Mode` | 适用场景 | 校验方式 |
+|---|---|---|---|
+| **OIDC 标准校验** | `Oidc`（默认） | 生产对接 Keycloak / 标准 OIDC | 使用 `Jwt:Authority` 拉取 JWKS 公钥严格校验 JWT 签名与过期时间（`MapInboundClaims=false` 保留原始 claim） |
+| **内网信任外部 JWT** | `TrustedJwt` | 内网多系统协同（Keycloak / 公司级系统 JWT） | 使用 `TrustedJwtAuthenticationHandler` 无条件解析传入 Bearer JWT 中的 Claims（不向认证中心验签）；当 `Jwt:AllowHeaderIdentity=true` 且未传 Bearer Token 时，也支持通过 `X-User-Id` / `X-User-Name` 请求头识别操作人 |
+
+> 两种模式都会经过 `HttpContextCurrentUser` 统一提取 `UserId`（默认 `preferred_username`，回退 `sub` / `employee_id` / `uid`）与 `UserName`（默认 `name`，回退 `FallbackUserNameClaims`）。
+
+**Keycloak 中文姓名顺序自动纠正（`Jwt:PreferFamilyNameFirstForChinese=true`，默认开启）**：
+- Keycloak 对中文用户通常返回 `given_name`（名）在前的 `"名 姓"`（如 `name="子强 付"`、`given_name="子强"`、`family_name="付"`）；
+- 流程中心在读取 JWT 的 `name` 时，若检测到 `family_name` 或 `given_name` 含中文且 `name` 与 `"{given_name} {family_name}"`（或连写）一致，会自动按中国姓名习惯拼接为 **姓在前名在后**（`"付子强"`）；缺少 `name` 仅传 `family_name`/`given_name` 时同理拼接，纯英文名（如 `"John Smith"`）或公司级自定义姓名 claim（如 `cn`、`real_name`）保持原样不变。
 
 #### 1) 免鉴权只读查询接口（已标注 `[AllowAnonymous]`，无需传 JWT / `X-User-Id`）
 适合业务系统在收到流程回调后直接回查审签明细、流程进度、流程图及实例变量：

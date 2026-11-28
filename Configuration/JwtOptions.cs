@@ -19,6 +19,13 @@ namespace FlowableWrapper.Configuration
 
         public IList<string> FallbackUserNameClaims { get; set; } = new List<string>();
 
+        public string GivenNameClaim { get; set; } = "given_name";
+
+        public string FamilyNameClaim { get; set; } = "family_name";
+
+        /// <summary>中文姓名顺序：当存在 family_name 与 given_name（如 Keycloak）且含中文时，按「姓+名」拼接并纠正 "名 姓" 倒序。</summary>
+        public bool PreferFamilyNameFirstForChinese { get; set; } = true;
+
         /// <summary>内网模式：允许服务端代理指定 employeeId / operatorId 并对缺少的 requestId / userName 做宽容兜底。</summary>
         public bool AllowDelegatedOperator { get; set; } = false;
 
