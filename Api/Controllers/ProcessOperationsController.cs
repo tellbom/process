@@ -1,11 +1,13 @@
 using FlowableWrapper.Api.Filters;
 using FlowableWrapper.Application.Dtos;
 using FlowableWrapper.Application.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace FlowableWrapper.Api.Controllers;
 
 [ApiController]
+[AllowAnonymous]
 [Route("api/processes")]
 public sealed class ProcessOperationsController : ControllerBase
 {

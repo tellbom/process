@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using FlowableWrapper.Api.Filters;
 using FlowableWrapper.Application.Dtos;
 using FlowableWrapper.Application.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -12,6 +13,7 @@ namespace FlowableWrapper.Api.Controllers
     /// 流程查询接口（只读）
     /// </summary>
     [ApiController]
+    [AllowAnonymous]
     [Route("api/processes")]
     public class ProcessQueryController : ControllerBase
     {

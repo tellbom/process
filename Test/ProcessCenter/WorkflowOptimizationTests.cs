@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
+using FlowableWrapper.Api.Controllers;
 using FlowableWrapper.Application.Dtos;
 using FlowableWrapper.Application.Services;
 using FlowableWrapper.Configuration;
@@ -8,12 +9,14 @@ using FlowableWrapper.Domain.Abstractions;
 using FlowableWrapper.Domain.Flowable;
 using FlowableWrapper.Domain.Reliability;
 using FlowableWrapper.Domain.Services;
+using FlowableWrapper.HttpApi.Controllers;
 using FlowableWrapper.Infrastructure.Caching;
 using FlowableWrapper.Infrastructure.CurrentUser;
 using FlowableWrapper.Infrastructure.Dm8;
 using FlowableWrapper.Infrastructure.Readiness;
 using FlowableWrapper.Infrastructure.Security;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -214,6 +217,42 @@ public class WorkflowOptimizationTests
         });
         Assert.Equal(expectedValid, compiled.Valid);
         Assert.Empty(compiled.Issues.Where(i => i.Severity == "error"));
+    }
+
+    [Fact]
+    public void ReadOnlyQueryEndpointsAllowAnonymousWhileMutationEndpointsRequireAuthentication()
+    {
+        static bool AllowsAnonymous(Type controller, string methodName)
+        {
+            var method = controller.GetMethod(methodName)!;
+            return controller.IsDefined(typeof(AllowAnonymousAttribute), inherit: true)
+                || method.IsDefined(typeof(AllowAnonymousAttribute), inherit: true);
+        }
+
+        Assert.True(AllowsAnonymous(typeof(ProcessQueryController), nameof(ProcessQueryController.GetAuditHistory)));
+        Assert.True(AllowsAnonymous(typeof(ProcessQueryController), nameof(ProcessQueryController.GetProgress)));
+        Assert.True(AllowsAnonymous(typeof(ProcessQueryController), nameof(ProcessQueryController.GetStatus)));
+        Assert.True(AllowsAnonymous(typeof(ProcessQueryController), nameof(ProcessQueryController.GetProcessList)));
+        Assert.True(AllowsAnonymous(typeof(ProcessFlowRenderController), nameof(ProcessFlowRenderController.GetFlowRender)));
+        Assert.True(AllowsAnonymous(typeof(ProcessOperationsController), nameof(ProcessOperationsController.Get)));
+        Assert.True(AllowsAnonymous(typeof(BpmnController), nameof(BpmnController.GetNodes)));
+        Assert.True(AllowsAnonymous(typeof(BpmnController), nameof(BpmnController.GetStartability)));
+        Assert.True(AllowsAnonymous(typeof(BpmnController), nameof(BpmnController.GetDeploymentStatus)));
+        Assert.True(AllowsAnonymous(typeof(WorkflowWorkbenchController), nameof(WorkflowWorkbenchController.Definitions)));
+        Assert.True(AllowsAnonymous(typeof(WorkflowWorkbenchController), nameof(WorkflowWorkbenchController.Artifact)));
+        Assert.True(AllowsAnonymous(typeof(WorkflowWorkbenchController), nameof(WorkflowWorkbenchController.Readiness)));
+        Assert.True(AllowsAnonymous(typeof(WorkflowWorkbenchController), nameof(WorkflowWorkbenchController.Variables)));
+
+        Assert.False(AllowsAnonymous(typeof(ProcessController), nameof(ProcessController.StartProcess)));
+        Assert.False(AllowsAnonymous(typeof(ProcessController), nameof(ProcessController.TerminateProcess)));
+        Assert.False(AllowsAnonymous(typeof(TaskController), nameof(TaskController.GetPendingTasks)));
+        Assert.False(AllowsAnonymous(typeof(TaskController), nameof(TaskController.CompleteTask)));
+        Assert.False(AllowsAnonymous(typeof(TaskController), nameof(TaskController.ReassignTask)));
+        Assert.False(AllowsAnonymous(typeof(BpmnController), nameof(BpmnController.Deploy)));
+        Assert.False(AllowsAnonymous(typeof(BpmnController), nameof(BpmnController.DeleteDeployment)));
+        Assert.False(AllowsAnonymous(typeof(WorkflowWorkbenchController), nameof(WorkflowWorkbenchController.Compile)));
+        Assert.False(AllowsAnonymous(typeof(WorkflowWorkbenchController), nameof(WorkflowWorkbenchController.NextStep)));
+        Assert.False(AllowsAnonymous(typeof(FailedDeliveryAdminController), nameof(FailedDeliveryAdminController.Retry)));
     }
 
     private static T Proxy<T>(Func<string, object?[]?, object?> handler) where T : class

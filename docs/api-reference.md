@@ -25,8 +25,25 @@
   ```
 - **全局异常响应**：错误时按状态码返回 `{ "code": "...", "message": "..." }` 或 `{ "success": false, "message": "..." }`。
 
-### 1.2 内网身份认证与姓名解析
-流程中心使用 `TrustedJwtAuthenticationHandler`，支持两种身份透传方式：
+### 1.2 内网身份认证、免鉴权查询与姓名解析
+流程中心使用 `TrustedJwtAuthenticationHandler` 配合接口分级鉴权：
+
+#### 1) 免鉴权只读查询接口（已标注 `[AllowAnonymous]`，无需传 JWT / `X-User-Id`）
+适合业务系统在收到流程回调后直接回查审签明细、流程进度、流程图及实例变量：
+- `GET /api/processes/{businessId}/audit-history`
+- `GET /api/processes/{businessId}/progress`
+- `GET /api/processes/{businessId}/status`
+- `GET /api/processes`
+- `GET /api/processes/{businessId}/flow-render`
+- `GET /api/processes/{businessId}/operations`
+- `GET /api/flowable/bpmn/{processDefinitionKey}/nodes`、`.../startability`、`GET /api/flowable/bpmn/deployments/status`
+- `GET /api/flowable/workbench/definitions`、`.../artifact`、`.../readiness`、`GET /api/flowable/workbench/instances/{processInstanceId}/variables`
+- `POST /api/test/workbench-callback`、`POST /api/callback/flowable`、`GET /health/live`、`GET /health/ready`
+
+> 如前端页面仍携带 `Authorization: Bearer <jwt>` 调用上述接口，身份解析依然生效，不受影响。
+
+#### 2) 需身份认证接口（发起 / 办理 / 转派 / 撤回 / 查待办 / 部署 / 运维管理）
+必须在以下两种方式中任选其一携带身份（推荐业务系统带真实操作人身份）：
 
 | 方式 | 请求头要求 | 适用场景 |
 |---|---|---|

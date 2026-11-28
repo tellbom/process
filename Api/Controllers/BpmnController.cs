@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using FlowableWrapper.Application.Dtos;
 using FlowableWrapper.Application.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
@@ -44,6 +45,7 @@ namespace FlowableWrapper.HttpApi.Controllers
         /// 查询流程定义节点语义（含驳回选项和 Slot 定义）
         /// GET /api/flowable/bpmn/{processDefinitionKey}/nodes
         /// </summary>
+        [AllowAnonymous]
         [HttpGet("{processDefinitionKey}/nodes")]
         public async Task<List<ProcessDefinitionNodeDto>> GetNodes(
             string processDefinitionKey)
@@ -64,6 +66,7 @@ namespace FlowableWrapper.HttpApi.Controllers
             return Ok(new { message = "部署删除成功" });
         }
 
+        [AllowAnonymous]
         [HttpGet("{processDefinitionKey}/startability")]
         public Task<ProcessDefinitionStartabilityDto> GetStartability(string processDefinitionKey)
         {
@@ -71,6 +74,7 @@ namespace FlowableWrapper.HttpApi.Controllers
             return _bpmnService.GetStartabilityAsync(processDefinitionKey);
         }
 
+        [AllowAnonymous]
         [HttpGet("deployments/status")]
         public Task<BpmnDeploymentStatusResponse> GetDeploymentStatus(
             [FromQuery] string processDefinitionKey,
